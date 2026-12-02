@@ -49,8 +49,8 @@ The script:
    a small wrapper that makes non-ASCII titles safe,
 4. installs the SANE backend and `libkmip` into the multiarch directory,
 5. adds a udev rule so the logged-in user can reach the scanner interface,
-6. creates the CUPS queue `Kyocera_GDI_MFP` (`printer-error-policy=abort-job`
-   so one bad job cannot stall the queue).
+6. creates a CUPS queue named after the model (e.g. `Kyocera_FS-1120MFP`) with
+   `printer-error-policy=abort-job` so one bad job cannot stall the queue).
 
 Options:
 
@@ -66,8 +66,8 @@ Requirements: `cups`, `cups-client`, `curl`, `unzip`, `ghostscript`
 ## Use
 
 ```bash
-lp -d Kyocera_GDI_MFP document.pdf
-lpstat -p Kyocera_GDI_MFP
+lp -d Kyocera_FS-1120MFP document.pdf
+lpstat -p Kyocera_FS-1120MFP
 
 scanimage -L                       # e.g. device `kyocera:libusb:001:011'
 scanimage -d 'kyocera:libusb:001:011' --mode Color --resolution 300 -o page.png

@@ -28,7 +28,7 @@ ROOT="${STAGE_ROOT:-}"
 MODEL_PIDS="0495 0496 0497 0498 04fd 04fe 04ff"
 STATE_DIR="$ROOT/usr/local/kyocera"
 SCANNER_DIR="$STATE_DIR/scanner"
-QUEUE="Kyocera_GDI_MFP"
+QUEUE=""   # derived from the detected model
 
 PRINT_ONLY=0
 ASSUME_YES=0
@@ -76,7 +76,9 @@ detect_device() {
     fi
     DEVICE_URI="$(printf '%s\n' "$usb_line" | sed 's/^direct //')"
     DEVICE_MODEL="$(printf '%s\n' "$DEVICE_URI" | sed -n 's#^usb://[^/]*/\([^?]*\).*#\1#p')"
+    QUEUE="Kyocera_${DEVICE_MODEL//[^A-Za-z0-9_.-]/_}"
     log "device: $DEVICE_URI"
+    log "queue:  $QUEUE"
 }
 
 # --------------------------------------------------------------------------
@@ -138,7 +140,7 @@ for bin in curl unzip dpkg-deb tar; do
 done
 
 if [ -z "$ROOT" ]; then
-    for bin in lpadmin lpstat; do
+    for bin in lpinfo lpadmin lpstat; do
         command -v "$bin" >/dev/null 2>&1 || {
             echo "missing required command: $bin (install cups-client)" >&2
             exit 1
@@ -148,9 +150,13 @@ if [ -z "$ROOT" ]; then
 else
     DEVICE_URI="${DEVICE_URI:-usb://Kyocera/FS-1120MFP?serial=TEST}"
     DEVICE_MODEL="$(printf '%s\n' "$DEVICE_URI" | sed -n 's#^usb://[^/]*/\([^?]*\).*#\1#p')"
+    QUEUE="Kyocera_${DEVICE_MODEL//[^A-Za-z0-9_.-]/_}"
 fi
 
 mkdir -p "$BACKUP"
+for f in /etc/sane.d/dll.conf /etc/cups/printers.conf; do
+    [ -f "$f" ] && cp -a "$f" "$BACKUP/" 2>/dev/null || true
+done
 log "backups: $BACKUP"
 
 # --------------------------------------------------------------------------
