@@ -1,0 +1,30 @@
+#!/bin/bash
+# Wrapper around Kyocera's proprietary rastertokpsl filter (2012 binary).
+#
+# CUPS starts a filter with argv[0]=printer, argv[1]=job-id, ... but for a
+# shebang script the kernel drops argv[0], so inside this script $1 is the
+# job-id:  $1=job  $2=user  $3=title  $4=copies  $5=options  $6=file
+# The raster stream arrives on stdin; the vendor build reads it from there,
+# so the trailing original filename is not forwarded.
+#
+# The old binary is not safe with non-ASCII bytes (Cyrillic filenames are
+# common here) and aborts with a buffer overflow, which wedges the device
+# until a power cycle.  The title is therefore transliterated to plain ASCII
+# with a neutral fallback.
+set -euo pipefail
+
+export LC_ALL=C
+
+job_id="${1:-}"
+user="${2:-}"
+title="${3:-}"
+copies="${4:-1}"
+options="${5:-}"
+
+clean_title="$(printf '%s' "$title" | iconv -f UTF-8 -t ASCII//TRANSLIT 2>/dev/null | sed 's/[^A-Za-z0-9._ -]//g; s/^[ ._-]*//; s/[ ._-]*$//' | cut -c1-31)"
+case "$clean_title" in
+    *[A-Za-z0-9]*) ;;
+    *) clean_title="job" ;;
+esac
+
+exec /usr/lib/cups/filter/rastertokpsl_amd64 "$job_id" "$user" "$clean_title" "$copies" "$options"

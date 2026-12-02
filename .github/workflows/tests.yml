@@ -1,0 +1,15 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  wrapper:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: wrapper tests
+        run: bash tests/test_wrapper.sh
+      - name: scripts parse
+        run: bash -n install.sh && bash -n files/rastertokpsl && bash -n tests/test_wrapper.sh
