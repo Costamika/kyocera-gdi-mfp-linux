@@ -1,0 +1,13 @@
+Third-party notice
+==================
+
+`install.sh` downloads, at the user's request, software published by
+KYOCERA Document Solutions Inc.:
+
+  * Kyocera Linux print driver 1.1203 (rastertokpsl filter, PPD files)
+  * Kyocera SANE driver 1.1.0228 (libsane-kyocera, libkmip, kyocera.conf)
+
+That software is Copyright (c) KYOCERA Document Solutions Inc., All Rights
+Reserved, and is governed by Kyocera's own license terms.  It is not part of
+this project and is not redistributed in this repository; it is fetched from
+Kyocera's support portal at install time and only used locally.
