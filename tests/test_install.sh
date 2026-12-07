@@ -913,6 +913,16 @@ else
     [ -n "$(find "$ist" -maxdepth 1 -name 'migration-*' -print -quit)" ] || fail "migration copy not kept"
 fi
 
+# A directory the manifest already records but that is missing on disk is
+# recreated without a second record (duplicates make the manifest invalid).
+dr="$tmp/dir-recorded-missing"; mkdir -p "$dr/var/lib/kyocera-gdi-mfp"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' 'dir	/usr/local' 'dir	/usr/local/kyocera' 'dir	/usr/local/kyocera/scanner' \
+    >"$dr/var/lib/kyocera-gdi-mfp/manifest"
+run_install "$dr" || fail "install with recorded-but-missing directories failed: $(cat "$tmp/out.log")"
+[ "$(cut -f2 "$dr/var/lib/kyocera-gdi-mfp/manifest" | sort | uniq -d | grep -c .)" = 0 ] ||
+    fail "duplicate directory records after install"
+run_uninstall "$dr" || fail "uninstall after recorded-but-missing directories failed: $(cat "$tmp/out.log")"
+
 # --------------------------------------------------------------------------
 # Uninstall on a system that was never installed succeeds.
 # --------------------------------------------------------------------------

@@ -477,7 +477,11 @@ ensure_dir() {
         m=0755
         if [ "$i" -eq "$n" ]; then m="$mode"; fi
         mkdir -m "$m" "$d"
-        manifest_add dir "$(rel "$d")"
+        # A directory already recorded (for example after migration, or when
+        # it was removed by hand) must not get a second record.
+        if ! manifest_has_path "$(rel "$d")"; then
+            manifest_add dir "$(rel "$d")"
+        fi
     done
     [ -d "$p" ] || die "could not create directory $p"
 }
