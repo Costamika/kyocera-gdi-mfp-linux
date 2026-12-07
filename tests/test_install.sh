@@ -558,6 +558,29 @@ run_uninstall "$bn" || fail "uninstall with colliding paths failed: $(cat "$tmp/
 [ "$(cat "$bn/x/a__b/c")" = second ] || fail "/x/a__b/c restored with wrong content"
 
 # --------------------------------------------------------------------------
+# Directory ownership: only directories the installer created are removed,
+# and only when empty.
+# --------------------------------------------------------------------------
+dd="$tmp/dirs"; mkdir -p "$dd/etc/sane.d" "$dd/usr/share/cups/model"
+run_install "$dd" || fail "install for directory test failed"
+grep -qxF $'dir\t/usr/share/cups/model/Kyocera' "$dd/var/lib/kyocera-gdi-mfp/manifest" || fail "created directory not recorded"
+grep -qxF $'dir\t/etc/sane.d' "$dd/var/lib/kyocera-gdi-mfp/manifest" && fail "pre-existing directory recorded"
+[ "$(stat -c %a "$dd/usr/local/kyocera/scanner")" = 1777 ] || fail "scanner directory mode is not 1777"
+run_uninstall "$dd" || fail "directory uninstall failed"
+exists "$dd/usr/share/cups/model/Kyocera" && fail "created empty directory left behind"
+exists "$dd/usr/local/kyocera" && fail "created scanner parent left behind"
+[ -d "$dd/etc/sane.d" ] || fail "pre-existing directory removed"
+[ -d "$dd/usr/share/cups/model" ] || fail "pre-existing parent removed"
+
+# A created directory that the user filled is kept, with a note.
+nd="$tmp/dirs-nonempty"; mkdir -p "$nd/etc/sane.d"
+run_install "$nd" || fail "install for non-empty test failed"
+printf 'user file\n' >"$nd/usr/share/cups/model/Kyocera/keep.txt"
+run_uninstall "$nd" || fail "uninstall with user file failed"
+[ -f "$nd/usr/share/cups/model/Kyocera/keep.txt" ] || fail "user file in created directory removed"
+grep -q 'kept non-empty directory' "$tmp/out.log" || fail "no note about kept directory"
+
+# --------------------------------------------------------------------------
 # Uninstall on a system that was never installed succeeds.
 # --------------------------------------------------------------------------
 empty="$tmp/empty"

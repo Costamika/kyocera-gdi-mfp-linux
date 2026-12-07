@@ -82,6 +82,7 @@ rel() { printf '%s\n' "${1#"$ROOT"}"; }
 #   replaced PATH NAME        pre-existing path replaced; NAME is its backup
 #   dll     kyocera           line appended to /etc/sane.d/dll.conf
 #   queue   NAME              CUPS queue created by the installer
+#   dir     PATH              directory created by the installer (removed only if empty)
 manifest_add() { printf '%s\n' "$(printf '%s\t' "$@" | sed 's/\t$//')" >>"$MANIFEST"; }
 
 manifest_has_path() {
@@ -159,6 +160,9 @@ manifest_validate() {
         queue)
             [ -z "$b" ] && [[ "$a" =~ ^Kyocera_[A-Za-z0-9_.-]+$ ]] || bad="invalid queue record"
             ;;
+        dir)
+            valid_abs_path "$a" && [ -z "$b" ] || bad="invalid dir record"
+            ;;
         *)
             bad="unknown record type '$type'"
             ;;
@@ -204,6 +208,23 @@ save_replaced() {
     manifest_add replaced "$r" "$bname"
 }
 
+
+# Create a directory tree below ROOT and record every directory this call
+# created.  Directories that already existed are never recorded.
+ensure_dir() {
+    local mode="$1" p="$2" d
+    local -a missing=()
+    d="$p"
+    while [ -n "$d" ] && [ "$d" != "$ROOT" ] && [ "$d" != "/" ] && [ ! -e "$d" ] && [ ! -L "$d" ]; do
+        missing=("$d" "${missing[@]}")
+        d="${d%/*}"
+    done
+    for d in "${missing[@]}"; do
+        mkdir -m "$mode" "$d"
+        manifest_add dir "$(rel "$d")"
+    done
+    [ -d "$p" ] || die "could not create directory $p"
+}
 
 # Three cases for a destination path (see README "Safe removal"):
 #   new        absent before install            -> recorded as file, removed on uninstall
@@ -445,7 +466,7 @@ do_uninstall() {
     local type a b bdir
     while IFS=$'\t' read -r type a b; do
         case "$type" in
-        file | link | replaced)
+        file | link | replaced | dir)
             ancestors_are_plain "$ROOT$a" ||
                 die "refusing: symbolic link in the path of $a; nothing was removed"
             ;;
@@ -478,10 +499,15 @@ do_uninstall() {
     if [ -n "$(manifest_backup_name)" ] && [ -d "$bdir" ] && [ ! -L "$bdir" ]; then
         rm -rf "$bdir"
     fi
+    local -a dirs=()
+    while IFS=$'\t' read -r type a b; do
+        [ "$type" = dir ] && dirs=("$a" "${dirs[@]}")
+    done < <(tail -n +2 "$MANIFEST")
+    for a in "${dirs[@]}"; do
+        rmdir "$ROOT$a" 2>/dev/null || echo "note: kept non-empty directory $ROOT$a" >&2
+    done
+
     rm -f "$MANIFEST"
-    rmdir "$ROOT/usr/share/cups/model/Kyocera" 2>/dev/null || true
-    rmdir "$SCANNER_DIR" 2>/dev/null || true
-    rmdir "$ROOT/usr/local/kyocera" 2>/dev/null || true
     rmdir "$STATE_DIR" 2>/dev/null || true
 
     if [ -z "$ROOT" ]; then
@@ -621,25 +647,25 @@ main() {
     fi
     manifest_ensure_backup_name
 
-    install -d -m 0755 "$ROOT/usr/share/cups/model/Kyocera"
+    ensure_dir 0755 "$ROOT/usr/share/cups/model/Kyocera"
     while IFS= read -r ppd; do
         install_file "$ppd" "$ROOT/usr/share/cups/model/Kyocera/$(basename "$ppd")" 0644
     done <<<"$PPD_ALL"
 
-    install -d -m 0755 "$ROOT/usr/lib/cups/filter"
+    ensure_dir 0755 "$ROOT/usr/lib/cups/filter"
     install_file "$FILTER_SRC" "$ROOT/usr/lib/cups/filter/rastertokpsl_amd64" 0755
     install_file "$SCRIPT_DIR/files/rastertokpsl" "$ROOT/usr/lib/cups/filter/rastertokpsl" 0755
 
     if [ "$PRINT_ONLY" = 0 ]; then
         log "scanner files (SANE)"
         ARCH_DIR="$ROOT/usr/lib/$MULTIARCH"
-        install -d -m 0755 "$ARCH_DIR/sane"
+        ensure_dir 0755 "$ARCH_DIR/sane"
         install_file "$LIBKMIP_SRC" "$ARCH_DIR/libkmip.so.1.0.705" 0644
         install_link libkmip.so.1.0.705 "$ARCH_DIR/libkmip.so.1"
         install_file "$SANE_SRC" "$ARCH_DIR/sane/libsane-kyocera.so.1.0.24" 0644
         install_link libsane-kyocera.so.1.0.24 "$ARCH_DIR/sane/libsane-kyocera.so.1"
 
-        install -d -m 0755 "$ROOT/etc/sane.d"
+        ensure_dir 0755 "$ROOT/etc/sane.d"
         install_file "$SANE_CONF_SRC" "$ROOT/etc/sane.d/kyocera.conf" 0644
         if [ -f "$ROOT/etc/sane.d/dll.conf" ]; then
             if ! grep -qx 'kyocera' "$ROOT/etc/sane.d/dll.conf"; then
@@ -650,11 +676,11 @@ main() {
             echo "warning: $ROOT/etc/sane.d/dll.conf not found; install sane-utils and re-run" >&2
         fi
 
-        install -d -m 1777 "$SCANNER_DIR"
+        ensure_dir 1777 "$SCANNER_DIR"
         # The vendor backend writes each scanned page under SCANNER_DIR and does
         # not always delete it.  Purge leftovers daily.
         printf 'd %s 1777 root root 1d\n' "$SCANNER_DIR" >"$TMP/kyocera-scanner.conf"
-        install -d -m 0755 "$ROOT/etc/tmpfiles.d"
+        ensure_dir 0755 "$ROOT/etc/tmpfiles.d"
         install_file "$TMP/kyocera-scanner.conf" "$ROOT/etc/tmpfiles.d/kyocera-scanner.conf" 0644
 
         if [ -z "$ROOT" ]; then
@@ -667,7 +693,7 @@ main() {
     # it is only installed together with the SANE driver.
     if [ "$PRINT_ONLY" = 0 ]; then
         log "udev rules"
-        install -d -m 0755 "$ROOT/etc/udev/rules.d"
+        ensure_dir 0755 "$ROOT/etc/udev/rules.d"
         {
             echo '# Kyocera FS-10x0/11x0 GDI MFP: allow the active session to use the scanner.'
             for pid in $MODEL_PIDS; do
