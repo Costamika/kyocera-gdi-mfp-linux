@@ -572,6 +572,17 @@ exists "$dd/usr/local/kyocera" && fail "created scanner parent left behind"
 [ -d "$dd/etc/sane.d" ] || fail "pre-existing directory removed"
 [ -d "$dd/usr/share/cups/model" ] || fail "pre-existing parent removed"
 
+# Every directory the installer creates gets its own mode: 1777 only on the
+# scanner scratch directory, 0755 on all parents.  Start from an empty tree.
+pm="$tmp/dir-modes"; mkdir -p "$pm"
+run_install "$pm" || fail "install for mode test failed"
+for d in usr/share/cups/model/Kyocera usr/lib/cups/filter etc/sane.d etc/udev/rules.d etc/tmpfiles.d \
+    usr/local usr/local/kyocera; do
+    [ "$(stat -c %a "$pm/$d")" = 755 ] || fail "$d has mode $(stat -c %a "$pm/$d"), expected 755"
+done
+[ "$(stat -c %a "$pm/usr/local/kyocera/scanner")" = 1777 ] || fail "scanner directory mode not 1777"
+run_uninstall "$pm" || fail "uninstall after mode test failed"
+
 # A created directory that the user filled is kept, with a note.
 nd="$tmp/dirs-nonempty"; mkdir -p "$nd/etc/sane.d"
 run_install "$nd" || fail "install for non-empty test failed"

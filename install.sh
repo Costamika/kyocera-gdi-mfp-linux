@@ -212,15 +212,19 @@ save_replaced() {
 # Create a directory tree below ROOT and record every directory this call
 # created.  Directories that already existed are never recorded.
 ensure_dir() {
-    local mode="$1" p="$2" d
+    local mode="$1" p="$2" d m i=0 n
     local -a missing=()
     d="$p"
     while [ -n "$d" ] && [ "$d" != "$ROOT" ] && [ "$d" != "/" ] && [ ! -e "$d" ] && [ ! -L "$d" ]; do
         missing=("$d" "${missing[@]}")
         d="${d%/*}"
     done
+    n=${#missing[@]}
     for d in "${missing[@]}"; do
-        mkdir -m "$mode" "$d"
+        i=$((i + 1))
+        m=0755
+        if [ "$i" -eq "$n" ]; then m="$mode"; fi
+        mkdir -m "$m" "$d"
         manifest_add dir "$(rel "$d")"
     done
     [ -d "$p" ] || die "could not create directory $p"
