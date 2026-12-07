@@ -99,16 +99,33 @@ manifest_ensure_backup_name() {
     fi
 }
 
-valid_abs_path() {
-    local p="$1"
-    case "$p" in
-    /) return 1 ;;
-    /*) ;;
-    *) return 1 ;;
+# The only paths the installer ever writes.  Manifest records and install
+# targets outside these lists are refused, so a damaged or hand-edited manifest
+# cannot point at /home or any other system file.
+managed_file_path() {
+    case "$1" in
+    /usr/lib/cups/filter/rastertokpsl | /usr/lib/cups/filter/rastertokpsl_amd64 | \
+        /etc/sane.d/kyocera.conf | /etc/udev/rules.d/60-kyocera-gdi-mfp.rules | \
+        /etc/tmpfiles.d/kyocera-scanner.conf)
+        return 0
+        ;;
     esac
-    case "$p" in *[[:cntrl:]]*) return 1 ;; esac
-    case "$p/" in */../* | */./*) return 1 ;; esac
-    return 0
+    [[ "$1" =~ ^/usr/share/cups/model/Kyocera/Kyocera_FS-[0-9]{4}[A-Z]*GDI\.ppd$ ]] && return 0
+    [[ "$1" =~ ^/usr/lib/(x86_64|i386)-linux-gnu/(libkmip\.so\.1(\.0\.705)?|sane/libsane-kyocera\.so\.1(\.0\.24)?)$ ]] && return 0
+    return 1
+}
+
+managed_dir_path() {
+    case "$1" in
+    /usr | /usr/share | /usr/lib | /etc | /usr/local | /usr/share/cups | /usr/share/cups/model | \
+        /usr/share/cups/model/Kyocera | /usr/lib/cups | /usr/lib/cups/filter | /etc/udev | \
+        /etc/udev/rules.d | /etc/tmpfiles.d | /etc/sane.d | /usr/local/kyocera | \
+        /usr/local/kyocera/scanner)
+        return 0
+        ;;
+    esac
+    [[ "$1" =~ ^/usr/lib/(x86_64|i386)-linux-gnu(/sane)?$ ]] && return 0
+    return 1
 }
 
 # Refuse any path whose parent chain (below $ROOT) contains a symbolic link, so
@@ -152,14 +169,14 @@ manifest_validate() {
             backup_count=$((backup_count + 1))
             ;;
         file)
-            [ -z "$b" ] && valid_abs_path "$a" || bad="invalid file record"
+            [ -z "$b" ] && managed_file_path "$a" || bad="invalid or unmanaged file record"
             ;;
         link)
-            valid_abs_path "$a" && [[ "$b" =~ ^[^/[:cntrl:]]+$ ]] && [ "$b" != "." ] && [ "$b" != ".." ] ||
-                bad="invalid link record"
+            managed_file_path "$a" && [[ "$b" =~ ^[^/[:cntrl:]]+$ ]] && [ "$b" != "." ] && [ "$b" != ".." ] ||
+                bad="invalid or unmanaged link record"
             ;;
         replaced)
-            valid_abs_path "$a" && [[ "$b" =~ ^b[0-9]{4}$ ]] || bad="invalid replaced record"
+            managed_file_path "$a" && [[ "$b" =~ ^b[0-9]{4}$ ]] || bad="invalid or unmanaged replaced record"
             ;;
         dll)
             [ "$a" = kyocera ] && [ -z "$b" ] || bad="invalid dll record"
@@ -168,7 +185,7 @@ manifest_validate() {
             [ -z "$b" ] && [[ "$a" =~ ^Kyocera_[A-Za-z0-9_.-]+$ ]] || bad="invalid queue record"
             ;;
         dir)
-            valid_abs_path "$a" && [ -z "$b" ] || bad="invalid dir record"
+            managed_dir_path "$a" && [ -z "$b" ] || bad="invalid or unmanaged dir record"
             ;;
         *)
             bad="unknown record type '$type'"
@@ -222,6 +239,7 @@ ensure_dir() {
     local mode="$1" p="$2" d m i=0 n
     local -a missing=()
     ensure_writable_path "$p"
+    managed_dir_path "$(rel "$p")" || die "refusing to create unmanaged directory $p"
     d="$p"
     while [ -n "$d" ] && [ "$d" != "$ROOT" ] && [ "$d" != "/" ] && [ ! -e "$d" ] && [ ! -L "$d" ]; do
         missing=("$d" "${missing[@]}")
@@ -247,6 +265,7 @@ install_file() {
     local src="$1" dest="$2" mode="$3" r sum
     ensure_writable_path "$dest"
     r="$(rel "$dest")"
+    managed_file_path "$r" || die "refusing to install unmanaged path $r"
     if ! manifest_has_path "$r"; then
         if [ -f "$dest" ] && [ ! -L "$dest" ]; then
             if cmp -s "$dest" "$src"; then
@@ -273,6 +292,7 @@ install_link() {
     local target="$1" link="$2" r
     ensure_writable_path "$link"
     r="$(rel "$link")"
+    managed_file_path "$r" || die "refusing to link unmanaged path $r"
     if manifest_has_path "$r"; then
         ln -sfn "$target" "$link"
         return 0

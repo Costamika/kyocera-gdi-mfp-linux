@@ -405,10 +405,10 @@ sed -i '1d' "$st/var/lib/kyocera-gdi-mfp/manifest"
 expect_refusal "missing header" "$st"
 
 # 9. a valid manifest still uninstalls normally
-st="$tmp/m-valid"; mkdir -p "$st/usr/lib"; printf 'x\n' >"$st/usr/lib/ours"
-mk_manifest "$st" $'file\t/usr/lib/ours'
+st="$tmp/m-valid"; mkdir -p "$st/usr/lib/cups/filter"; printf 'x\n' >"$st/usr/lib/cups/filter/rastertokpsl"
+mk_manifest "$st" $'file\t/usr/lib/cups/filter/rastertokpsl'
 run_uninstall "$st" || fail "valid manifest rejected: $(cat "$tmp/out.log")"
-exists "$st/usr/lib/ours" && fail "valid manifest: our file not removed"
+exists "$st/usr/lib/cups/filter/rastertokpsl" && fail "valid manifest: our file not removed"
 
 # --------------------------------------------------------------------------
 # CUPS queue ownership.  The CUPS tools are replaced by stubs that keep the
@@ -560,22 +560,21 @@ run_uninstall "$nv" || fail "uninstall on clean system failed"
 [ "$(cat "$nv/etc/sane.d/kyocera.conf")" = mine ] || fail "clean-system uninstall removed a user file"
 
 # --------------------------------------------------------------------------
-# Backup names: paths that used to collide ('/x/a/b' and '/x/a__b') keep
-# separate backups and both come back on uninstall.
+# Backup names: several replaced files each get their own backup and all come
+# back on uninstall.
 # --------------------------------------------------------------------------
-bn="$tmp/backup-names"; mkdir -p "$bn/x/a" "$bn/x/a__b" "$bn/etc/sane.d"
-printf 'first\n' >"$bn/x/a/b"; printf 'second\n' >"$bn/x/a__b/c"
-printf 'ORIG\n' >"$bn/etc/sane.d/kyocera.conf"
+bn="$tmp/backup-names"; mkdir -p "$bn/usr/lib/cups/filter" "$bn/etc/sane.d"
+printf 'first\n' >"$bn/usr/lib/cups/filter/rastertokpsl"; printf 'second\n' >"$bn/etc/sane.d/kyocera.conf"
 mkdir -p "$bn/var/lib/kyocera-gdi-mfp"; printf '%s\n' '# kyocera-gdi-mfp manifest v2' >"$bn/var/lib/kyocera-gdi-mfp/manifest"
 ( STAGE_ROOT="$bn" source "$repo/install.sh"
-  save_replaced "$bn/x/a/b"
-  save_replaced "$bn/x/a__b/c"
-  printf 'changed1\n' >"$bn/x/a/b"; printf 'changed2\n' >"$bn/x/a__b/c" ) || fail "save_replaced failed"
+  save_replaced "$bn/usr/lib/cups/filter/rastertokpsl"
+  save_replaced "$bn/etc/sane.d/kyocera.conf"
+  printf 'changed1\n' >"$bn/usr/lib/cups/filter/rastertokpsl"; printf 'changed2\n' >"$bn/etc/sane.d/kyocera.conf" ) || fail "save_replaced failed"
 [ "$(grep -c '^replaced' "$bn/var/lib/kyocera-gdi-mfp/manifest")" = 2 ] || fail "expected two replaced records"
 [ "$(cut -f3 "$bn/var/lib/kyocera-gdi-mfp/manifest" | grep -c '^b')" = 2 ] || fail "backup names not unique"
-run_uninstall "$bn" || fail "uninstall with colliding paths failed: $(cat "$tmp/out.log")"
-[ "$(cat "$bn/x/a/b")" = first ] || fail "/x/a/b restored with wrong content"
-[ "$(cat "$bn/x/a__b/c")" = second ] || fail "/x/a__b/c restored with wrong content"
+run_uninstall "$bn" || fail "uninstall with two replaced files failed: $(cat "$tmp/out.log")"
+[ "$(cat "$bn/usr/lib/cups/filter/rastertokpsl")" = first ] || fail "filter restored with wrong content"
+[ "$(cat "$bn/etc/sane.d/kyocera.conf")" = second ] || fail "kyocera.conf restored with wrong content"
 
 # --------------------------------------------------------------------------
 # Directory ownership: only directories the installer created are removed,
@@ -610,6 +609,20 @@ printf 'user file\n' >"$nd/usr/share/cups/model/Kyocera/keep.txt"
 run_uninstall "$nd" || fail "uninstall with user file failed"
 [ -f "$nd/usr/share/cups/model/Kyocera/keep.txt" ] || fail "user file in created directory removed"
 grep -q 'kept non-empty directory' "$tmp/out.log" || fail "no note about kept directory"
+
+# --------------------------------------------------------------------------
+# Allowlist: only paths the installer manages may appear in the manifest.
+# --------------------------------------------------------------------------
+al="$tmp/allowlist"; mkdir -p "$al/home/user"; printf 'important\n' >"$al/home/user/important.txt"
+for rec in $'file\t/home/user/important.txt' $'link\t/home/user/important.txt\tx' \
+    $'replaced\t/home/user/important.txt\tb0001' $'dir\t/home/user' $'file\t/usr/bin/sudo' \
+    $'file\t/etc/passwd' $'file\t/usr/lib/cups/filter/../../../../home/user/important.txt'; do
+    mk_manifest "$al" "$rec"
+    expect_refusal "unmanaged record: $rec" "$al"
+    [ "$(cat "$al/home/user/important.txt")" = important ] || fail "unmanaged record touched user file"
+done
+mk_manifest "$al" $'file\t/etc/sane.d/kyocera.conf'
+run_uninstall "$al" || fail "managed path rejected"
 
 # --------------------------------------------------------------------------
 # Uninstall on a system that was never installed succeeds.
