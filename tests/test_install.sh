@@ -540,6 +540,24 @@ run_uninstall "$nv" || fail "uninstall on clean system failed"
 [ "$(cat "$nv/etc/sane.d/kyocera.conf")" = mine ] || fail "clean-system uninstall removed a user file"
 
 # --------------------------------------------------------------------------
+# Backup names: paths that used to collide ('/x/a/b' and '/x/a__b') keep
+# separate backups and both come back on uninstall.
+# --------------------------------------------------------------------------
+bn="$tmp/backup-names"; mkdir -p "$bn/x/a" "$bn/x/a__b" "$bn/etc/sane.d"
+printf 'first\n' >"$bn/x/a/b"; printf 'second\n' >"$bn/x/a__b/c"
+printf 'ORIG\n' >"$bn/etc/sane.d/kyocera.conf"
+mkdir -p "$bn/var/lib/kyocera-gdi-mfp"; printf '%s\n' '# kyocera-gdi-mfp manifest v2' >"$bn/var/lib/kyocera-gdi-mfp/manifest"
+( STAGE_ROOT="$bn" source "$repo/install.sh"
+  save_replaced "$bn/x/a/b"
+  save_replaced "$bn/x/a__b/c"
+  printf 'changed1\n' >"$bn/x/a/b"; printf 'changed2\n' >"$bn/x/a__b/c" ) || fail "save_replaced failed"
+[ "$(grep -c '^replaced' "$bn/var/lib/kyocera-gdi-mfp/manifest")" = 2 ] || fail "expected two replaced records"
+[ "$(cut -f3 "$bn/var/lib/kyocera-gdi-mfp/manifest" | grep -c '^b')" = 2 ] || fail "backup names not unique"
+run_uninstall "$bn" || fail "uninstall with colliding paths failed: $(cat "$tmp/out.log")"
+[ "$(cat "$bn/x/a/b")" = first ] || fail "/x/a/b restored with wrong content"
+[ "$(cat "$bn/x/a__b/c")" = second ] || fail "/x/a__b/c restored with wrong content"
+
+# --------------------------------------------------------------------------
 # Uninstall on a system that was never installed succeeds.
 # --------------------------------------------------------------------------
 empty="$tmp/empty"
