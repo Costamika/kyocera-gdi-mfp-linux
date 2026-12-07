@@ -1,0 +1,8 @@
+# Kyocera FS-10x0/11x0 GDI MFP: allow the active session to use the scanner.
+SUBSYSTEM=="usb", ATTR{idVendor}=="0482", ATTR{idProduct}=="0495", MODE="0660", GROUP="lp", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0482", ATTR{idProduct}=="0496", MODE="0660", GROUP="lp", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0482", ATTR{idProduct}=="0497", MODE="0660", GROUP="lp", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0482", ATTR{idProduct}=="0498", MODE="0660", GROUP="lp", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0482", ATTR{idProduct}=="04fd", MODE="0660", GROUP="lp", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0482", ATTR{idProduct}=="04fe", MODE="0660", GROUP="lp", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0482", ATTR{idProduct}=="04ff", MODE="0660", GROUP="lp", TAG+="uaccess"

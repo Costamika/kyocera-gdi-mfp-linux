@@ -1,0 +1,34 @@
+# kyocera-gdi-mfp manifest v2
+backup	backup-20261207-101642-456390621
+dir	/usr
+dir	/usr/share
+dir	/usr/share/cups
+dir	/usr/share/cups/model
+dir	/usr/share/cups/model/Kyocera
+file	/usr/share/cups/model/Kyocera/Kyocera_FS-1020MFPGDI.ppd
+file	/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd
+file	/usr/share/cups/model/Kyocera/Kyocera_FS-1060DNGDI.ppd
+file	/usr/share/cups/model/Kyocera/Kyocera_FS-1040GDI.ppd
+file	/usr/share/cups/model/Kyocera/Kyocera_FS-1125MFPGDI.ppd
+file	/usr/share/cups/model/Kyocera/Kyocera_FS-1025MFPGDI.ppd
+dir	/usr/lib
+dir	/usr/lib/cups
+dir	/usr/lib/cups/filter
+file	/usr/lib/cups/filter/rastertokpsl_amd64
+file	/usr/lib/cups/filter/rastertokpsl
+dir	/usr/lib/x86_64-linux-gnu
+dir	/usr/lib/x86_64-linux-gnu/sane
+file	/usr/lib/x86_64-linux-gnu/libkmip.so.1.0.705
+link	/usr/lib/x86_64-linux-gnu/libkmip.so.1	libkmip.so.1.0.705
+file	/usr/lib/x86_64-linux-gnu/sane/libsane-kyocera.so.1.0.24
+link	/usr/lib/x86_64-linux-gnu/sane/libsane-kyocera.so.1	libsane-kyocera.so.1.0.24
+replaced	/etc/sane.d/kyocera.conf	b0001
+dll	kyocera
+dir	/usr/local
+dir	/usr/local/kyocera
+dir	/usr/local/kyocera/scanner
+dir	/etc/tmpfiles.d
+file	/etc/tmpfiles.d/kyocera-scanner.conf
+dir	/etc/udev
+dir	/etc/udev/rules.d
+file	/etc/udev/rules.d/60-kyocera-gdi-mfp.rules

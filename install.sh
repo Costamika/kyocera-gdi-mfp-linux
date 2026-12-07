@@ -194,6 +194,127 @@ ancestors_are_plain() {
     return 0
 }
 
+# Identity of PATH if it is one of the bytes an earlier release shipped, else
+# "?".  Used when migrating a manifest that did not record identities.
+known_identity() {
+    local p="$1" sum
+    if [ -f "$p" ] && [ ! -L "$p" ]; then
+        sum="$(sha256sum "$p" | cut -d' ' -f1)"
+        if [[ " $KNOWN_PAYLOAD_SHA256 " == *" $sum "* ]]; then
+            printf '%s\n' "$sum"
+            return 0
+        fi
+    fi
+    printf '?\n'
+}
+
+# Convert a manifest written by an earlier release (v1: no header, plain paths;
+# v2: typed records without identities) to v3.  The state as it was is copied
+# to STATE_DIR/migration-<time> first.  Nothing changes if the old manifest
+# names a path this installer does not manage.
+migrate_manifest() {
+    local header kind line type a b c snap bdir bname n rec newm f
+    local -A rl=()
+    [ -f "$MANIFEST" ] || return 0
+    header="$(head -n 1 "$MANIFEST")"
+    [ "$header" = "$MANIFEST_HEADER" ] && return 0
+    if [ "$header" = '# kyocera-gdi-mfp manifest v2' ]; then
+        kind=v2
+    else
+        kind=v1
+    fi
+
+    # 1. Validate everything first.
+    while IFS= read -r line; do
+        [ -z "$line" ] && die "old manifest has an empty line; nothing was changed"
+        if [ "$kind" = v1 ]; then
+            [ "$line" = '@dll.conf-line kyocera' ] && continue
+            managed_file_path "$line" || managed_dir_path "$line" ||
+                die "old manifest names an unmanaged path ($line); nothing was changed"
+        else
+            IFS=$'\t' read -r type a b c <<<"$line"
+            case "$type" in
+            backup | dll | queue) ;;
+            dir) managed_dir_path "$a" || die "old manifest names an unmanaged directory ($a); nothing was changed" ;;
+            file | link | replaced) managed_file_path "$a" ||
+                die "old manifest names an unmanaged path ($a); nothing was changed" ;;
+            *) die "old manifest has an unknown record ($type); nothing was changed" ;;
+            esac
+        fi
+    done < <(if [ "$kind" = v2 ]; then tail -n +2 "$MANIFEST"; else cat "$MANIFEST"; fi)
+
+    # 2. Keep the previous state.
+    snap="$STATE_DIR/migration-$(date +%Y%m%d-%H%M%S-%N)"
+    mkdir -m 0700 "$snap"
+    for f in "$STATE_DIR"/*; do
+        [ "$f" = "$snap" ] && continue
+        cp -a "$f" "$snap/"
+    done
+    log "migrating manifest from $kind; previous state saved in $snap"
+
+    # 3. Convert.
+    newm="$MANIFEST.new"
+    printf '%s\n' "$MANIFEST_HEADER" >"$newm"
+    bname=""
+    if [ "$kind" = v1 ]; then
+        if [ -f "$STATE_DIR/last-backup" ]; then
+            bname="$(basename "$(cat "$STATE_DIR/last-backup")")"
+        fi
+    else
+        bname="$(awk -F'\t' '$1 == "backup" { print $2; exit }' "$MANIFEST")"
+    fi
+    bdir="$STATE_DIR/$bname"
+    if [ -n "$bname" ]; then
+        printf 'backup\t%s\n' "$bname" >>"$newm"
+    fi
+
+    # v1 keeps backups in restore.list: give each a numbered name.
+    n=0
+    if [ "$kind" = v1 ] && [ -n "$bname" ] && [ -f "$bdir/restore.list" ]; then
+        while IFS=$'\t' read -r a b; do
+            [ -n "$a" ] || continue
+            managed_file_path "$a" || die "old restore list names an unmanaged path ($a); nothing was changed"
+            { [ -e "$bdir/$b" ] || [ -L "$bdir/$b" ]; } || die "backup of $a is missing; nothing was changed"
+            n=$((n + 1))
+            rec="$(printf 'b%04d' "$n")"
+            mv "$bdir/$b" "$bdir/$rec"
+            rl[$a]="$rec"
+            printf 'replaced\t%s\t%s\t%s\t%s\n' "$a" "$rec" "$(object_id "$bdir/$rec")" \
+                "$(known_identity "$ROOT$a")" >>"$newm"
+        done <"$bdir/restore.list"
+    fi
+
+    if [ "$kind" = v1 ]; then
+        while IFS= read -r line; do
+            if [ "$line" = '@dll.conf-line kyocera' ]; then
+                printf 'dll\tkyocera\n' >>"$newm"
+            elif [ -n "${rl[$line]:-}" ]; then
+                :
+            elif [ -L "$ROOT$line" ]; then
+                printf 'link\t%s\t%s\n' "$line" "$(readlink "$ROOT$line")" >>"$newm"
+            else
+                printf 'file\t%s\t%s\n' "$line" "$(known_identity "$ROOT$line")" >>"$newm"
+            fi
+        done <"$MANIFEST"
+    else
+        while IFS=$'\t' read -r type a b c; do
+            case "$type" in
+            backup) ;;
+            file) printf 'file\t%s\t%s\n' "$a" "$(known_identity "$ROOT$a")" >>"$newm" ;;
+            replaced)
+                printf 'replaced\t%s\t%s\t%s\t%s\n' "$a" "$b" "$(object_id "$bdir/$b")" \
+                    "$(known_identity "$ROOT$a")" >>"$newm"
+                ;;
+            *) printf '%s\n' "$(printf '%s\t%s' "$type" "$a")${b:+$(printf '\t%s' "$b")}${c:+$(printf '\t%s' "$c")}" >>"$newm" ;;
+            esac
+        done < <(tail -n +2 "$MANIFEST")
+    fi
+
+    mv "$newm" "$MANIFEST"
+    rm -f "$STATE_DIR/last-backup" "$bdir/restore.list"
+    echo "note: manifest converted to v3; unverified identities are '?'" >&2
+}
+
 # Validate the whole manifest before any deletion.  Any problem aborts the
 # uninstall with a diagnostic and nothing is removed.
 manifest_validate() {
@@ -612,6 +733,7 @@ do_uninstall() {
         return 0
     fi
 
+    migrate_manifest
     manifest_validate || die "manifest is damaged; nothing was removed"
 
     local type a b c d
@@ -787,6 +909,7 @@ main() {
     # Stage 2: write to the system.
     # --------------------------------------------------------------------------
     install -d -m 0755 "$STATE_DIR"
+    migrate_manifest
     if [ ! -f "$MANIFEST" ]; then
         printf '%s\n' "$MANIFEST_HEADER" >"$MANIFEST"
     fi

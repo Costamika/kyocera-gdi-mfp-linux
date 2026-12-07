@@ -1,0 +1,16 @@
+/usr/share/cups/model/Kyocera/Kyocera_FS-1020MFPGDI.ppd
+/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd
+/usr/share/cups/model/Kyocera/Kyocera_FS-1060DNGDI.ppd
+/usr/share/cups/model/Kyocera/Kyocera_FS-1040GDI.ppd
+/usr/share/cups/model/Kyocera/Kyocera_FS-1125MFPGDI.ppd
+/usr/share/cups/model/Kyocera/Kyocera_FS-1025MFPGDI.ppd
+/usr/lib/cups/filter/rastertokpsl_amd64
+/usr/lib/cups/filter/rastertokpsl
+/usr/lib/x86_64-linux-gnu/libkmip.so.1.0.705
+/usr/lib/x86_64-linux-gnu/libkmip.so.1
+/usr/lib/x86_64-linux-gnu/sane/libsane-kyocera.so.1.0.24
+/usr/lib/x86_64-linux-gnu/sane/libsane-kyocera.so.1
+/etc/sane.d/kyocera.conf
+@dll.conf-line kyocera
+/etc/tmpfiles.d/kyocera-scanner.conf
+/etc/udev/rules.d/60-kyocera-gdi-mfp.rules

@@ -732,6 +732,75 @@ grep -qxF Kyocera_FS-1120MFP "$QUEUES_FILE" && fail "recorded queue not removed"
 exists "$bs/usr/lib/cups/filter/rastertokpsl" && fail "installed wrapper not removed"
 
 # --------------------------------------------------------------------------
+# Migration from earlier manifests.  The fixtures are the state trees that the
+# installers of commit b91ae51 (v1: no header) and commit fd4a123 (v2) wrote.
+# --------------------------------------------------------------------------
+fx="$repo/tests/fixtures/migration"
+mig_copy() { # NAME: fresh copy of a fixture state tree under $tmp
+    local d="$tmp/mig-$1"
+    rm -rf "$d"; mkdir -p "$d"
+    cp -a "$fx/$2/." "$d/"
+    printf '%s\n' "$d"
+}
+v1="$(mig_copy v1 v1-b91ae51)"
+ORIG_SUM="$(printf 'ORIG\n' | sha256sum | cut -d' ' -f1)"
+
+# M1: v1 converts to v3: header, numbered backup, identities, snapshot kept.
+( STAGE_ROOT="$v1" source "$repo/install.sh"; migrate_manifest ) || fail "v1 migration failed"
+mf="$v1/var/lib/kyocera-gdi-mfp/manifest"
+[ "$(head -n 1 "$mf")" = "# kyocera-gdi-mfp manifest v3" ] || fail "v1 not converted to v3"
+grep -qxF $'replaced\t/etc/sane.d/kyocera.conf\tb0001\t'"$ORIG_SUM"$'\t?' "$mf" || fail "v1 replaced record wrong: $(grep replaced "$mf")"
+grep -qxF $'dll\tkyocera' "$mf" || fail "v1 dll marker not converted"
+grep -q $'^file\t/usr/lib/cups/filter/rastertokpsl\t' "$mf" || fail "v1 file record missing"
+[ -f "$v1/var/lib/kyocera-gdi-mfp/backup-20261207-101642-279631104/b0001" ] || fail "v1 backup not renamed to b0001"
+[ ! -e "$v1/var/lib/kyocera-gdi-mfp/last-backup" ] || fail "last-backup pointer kept"
+snap="$(find "$v1/var/lib/kyocera-gdi-mfp" -maxdepth 1 -name 'migration-*' -type d)"
+[ -n "$snap" ] && grep -q '@dll.conf-line kyocera' "$snap/manifest" || fail "previous state not saved"
+
+# M2: v2 converts to v3 and keeps its directory records.
+v2="$(mig_copy v2 v2-fd4a123)"
+( STAGE_ROOT="$v2" source "$repo/install.sh"; migrate_manifest ) || fail "v2 migration failed"
+mf2="$v2/var/lib/kyocera-gdi-mfp/manifest"
+[ "$(head -n 1 "$mf2")" = "# kyocera-gdi-mfp manifest v3" ] || fail "v2 not converted to v3"
+grep -qxF $'dir\t/usr' "$mf2" || fail "v2 dir record lost"
+grep -q $'^replaced\t/etc/sane.d/kyocera.conf\tb0001\t'"$ORIG_SUM"$'\t' "$mf2" || fail "v2 backup identity not recorded"
+
+# M3/M4: full update.  Install over an old state migrates it, refreshes the
+# identities, and a later uninstall restores the original kyocera.conf.
+for ver in v1 v2; do
+    if [ "$ver" = v1 ]; then name="v1-b91ae51"; else name="v2-fd4a123"; fi
+    fresh="$(mig_copy "upd-$ver" "$name")"
+    run_install "$fresh" || fail "update over $ver state failed: $(cat "$tmp/out.log")"
+    mfu="$fresh/var/lib/kyocera-gdi-mfp/manifest"
+    [ "$(head -n 1 "$mfu")" = "# kyocera-gdi-mfp manifest v3" ] || fail "$ver: manifest not v3 after update"
+    want="$(sha256sum "$fresh/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd" | cut -d' ' -f1)"
+    grep -q $'^file\t/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd\t'"$want"'$' "$mfu" ||
+        fail "$ver: identity not refreshed after update"
+    run_uninstall "$fresh" || fail "uninstall after $ver update failed: $(cat "$tmp/out.log")"
+    [ "$(cat "$fresh/etc/sane.d/kyocera.conf")" = ORIG ] || fail "$ver: original kyocera.conf not restored"
+    [ "$(cat "$fresh/etc/sane.d/dll.conf")" = other ] || fail "$ver: dll.conf not back to its original line"
+    exists "$fresh/usr/lib/cups/filter/rastertokpsl" && fail "$ver: installed wrapper left behind"
+    exists "$fresh/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd" && fail "$ver: installed PPD left behind"
+done
+
+# M5: an old manifest that names an unmanaged path is refused, unchanged.
+bad="$(mig_copy bad v1-b91ae51)"; printf '/home/user/important.txt\n' >>"$bad/var/lib/kyocera-gdi-mfp/manifest"
+before="$(sha256sum "$bad/var/lib/kyocera-gdi-mfp/manifest" | cut -d' ' -f1)"
+if ( STAGE_ROOT="$bad" source "$repo/install.sh"; migrate_manifest ) 2>"$tmp/out.log"; then
+    fail "migration accepted an unmanaged path"
+fi
+[ "$(sha256sum "$bad/var/lib/kyocera-gdi-mfp/manifest" | cut -d' ' -f1)" = "$before" ] || fail "manifest changed by refused migration"
+[ -z "$(find "$bad/var/lib/kyocera-gdi-mfp" -maxdepth 1 -name 'migration-*')" ] || fail "snapshot made for refused migration"
+
+# M6: a v1 backup that is missing: migration refuses, nothing is renamed.
+gone="$(mig_copy gone v1-b91ae51)"; rm -f "$gone/var/lib/kyocera-gdi-mfp/backup-20261207-101642-279631104/etc__sane.d__kyocera.conf"
+if ( STAGE_ROOT="$gone" source "$repo/install.sh"; migrate_manifest ) 2>"$tmp/out.log"; then
+    fail "migration accepted a missing backup"
+fi
+grep -q 'nothing was changed' "$tmp/out.log" || fail "no diagnostic for missing backup"
+grep -q $'^@dll.conf-line kyocera$' "$gone/var/lib/kyocera-gdi-mfp/manifest" || fail "manifest changed by refused migration"
+
+# --------------------------------------------------------------------------
 # Uninstall on a system that was never installed succeeds.
 # --------------------------------------------------------------------------
 empty="$tmp/empty"
