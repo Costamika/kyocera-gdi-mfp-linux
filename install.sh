@@ -28,13 +28,17 @@ ROOT="${STAGE_ROOT:-}"
 
 # USB IDs of the MFP models whose scanner interface needs udev access.
 MODEL_PIDS="0495 0496 0497 0498 04fd 04fe 04ff"
-STATE_DIR="$ROOT/usr/local/kyocera"
-SCANNER_DIR="$STATE_DIR/scanner"
+# Installer state lives apart from the scanner scratch directory, so leftover
+# scans never affect how the installer behaves.
+STATE_DIR="$ROOT/var/lib/kyocera-gdi-mfp"
 MANIFEST="$STATE_DIR/manifest"
 LAST_BACKUP="$STATE_DIR/last-backup"
+SCANNER_DIR="$ROOT/usr/local/kyocera/scanner"
+# sha256 of wrapper releases that earlier versions of this installer shipped.
+# Replacing one of them does not need a backup: it is our own file.
+KNOWN_PREVIOUS_WRAPPER_SHA256="3360ee80d1c59a62257ec48a0faa8455e9c72ba6065292802e497da0a11dd24d dd4b3195590d4da990e7625a4e27fc48df54bdce04502ce99299947b418f50eb"
 QUEUE=""
 PPD_NAME=""
-LEGACY_INSTALL=0
 
 PRINT_ONLY=0
 ASSUME_YES=0
@@ -62,7 +66,7 @@ fi
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 TMP="$(mktemp -d)"
-BACKUP="$ROOT/root/kyocera-backup-$(date +%Y%m%d-%H%M%S-%N)"
+BACKUP="$STATE_DIR/backup-$(date +%Y%m%d-%H%M%S-%N)"
 cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT
 
@@ -86,14 +90,23 @@ record() {
     recorded "$1" || add_manifest_line "$(rel "$1")"
 }
 
-# Save the pre-install state of a path before the first write to it.  Paths
-# already in the manifest belong to a previous run and are never re-saved, and
-# a path already in the backup index keeps its original copy.
+# Save the pre-install state of a path before the first write to it.  Skipped
+# when the path is already in the manifest (written by this installer), when
+# the existing file already equals the new one, or when it is a previous
+# release of our own wrapper.  The first backup of a path is kept.
 backup_file() {
-    local p="$1" r name
-    [ "$LEGACY_INSTALL" = 1 ] && return 0
+    local p="$1" src="${2:-}" r name sum
     recorded "$p" && return 0
     { [ -e "$p" ] || [ -L "$p" ]; } || return 0
+    if [ -f "$p" ] && [ ! -L "$p" ]; then
+        if [ -n "$src" ] && cmp -s "$p" "$src"; then
+            return 0
+        fi
+        sum="$(sha256sum "$p" | cut -d' ' -f1)"
+        case " $KNOWN_PREVIOUS_WRAPPER_SHA256 " in
+        *" $sum "*) return 0 ;;
+        esac
+    fi
     r="$(rel "$p")"
     if [ -f "$BACKUP/restore.list" ] &&
         awk -F'\t' -v r="$r" '$1 == r { found = 1 } END { exit !found }' "$BACKUP/restore.list"; then
@@ -107,14 +120,16 @@ backup_file() {
 
 install_file() {
     local src="$1" dest="$2" mode="$3"
-    backup_file "$dest"
+    backup_file "$dest" "$src"
     install -m "$mode" "$src" "$dest"
     record "$dest"
 }
 
 install_link() {
     local target="$1" link="$2"
-    backup_file "$link"
+    if [ ! -L "$link" ] || [ "$(readlink "$link")" != "$target" ]; then
+        backup_file "$link"
+    fi
     ln -sfn "$target" "$link"
     record "$link"
 }
@@ -132,6 +147,7 @@ restore_backups() {
         mkdir -p "$(dirname "$ROOT$r")"
         cp -a "$src" "$ROOT$r"
     done <"$bdir/restore.list"
+    rm -rf "$bdir"
 }
 
 # --------------------------------------------------------------------------
@@ -254,6 +270,7 @@ do_uninstall() {
     rm -f "$MANIFEST" "$LAST_BACKUP"
     rmdir "$ROOT/usr/share/cups/model/Kyocera" 2>/dev/null || true
     rmdir "$SCANNER_DIR" 2>/dev/null || true
+    rmdir "$ROOT/usr/local/kyocera" 2>/dev/null || true
     rmdir "$STATE_DIR" 2>/dev/null || true
 
     if [ -z "$ROOT" ]; then
@@ -361,10 +378,7 @@ fi
 # Stage 2: write to the system.
 # --------------------------------------------------------------------------
 install -d -m 0755 "$STATE_DIR"
-if [ ! -f "$MANIFEST" ] && [ ! -f "$LAST_BACKUP" ] && [ -d "$SCANNER_DIR" ]; then
-    LEGACY_INSTALL=1
-    echo "note: earlier install without manifest detected; files will be replaced, not backed up" >&2
-elif [ -f "$LAST_BACKUP" ]; then
+if [ -f "$LAST_BACKUP" ]; then
     # Re-run or retry: keep the original backup set instead of starting a new one.
     BACKUP="$ROOT$(cat "$LAST_BACKUP")"
 else

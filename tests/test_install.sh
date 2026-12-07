@@ -117,7 +117,7 @@ run_install "$stage" || fail "staged install failed: $(cat "$tmp/out.log")"
 [ -f "$stage/etc/tmpfiles.d/kyocera-scanner.conf" ] || fail "tmpfiles rule not installed"
 grep -qx 'kyocera' "$stage/etc/sane.d/dll.conf" || fail "dll.conf not updated"
 grep -q 'ppd:.*Kyocera_FS-1120MFPGDI.ppd' "$tmp/out.log" || fail "PPD choice not logged"
-MANIFEST="$stage/usr/local/kyocera/manifest"
+MANIFEST="$stage/var/lib/kyocera-gdi-mfp/manifest"
 [ -f "$MANIFEST" ] || fail "manifest not written"
 grep -qxF '/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd' "$MANIFEST" || fail "manifest paths not stage-relative"
 ! grep -q "$stage" "$MANIFEST" || fail "manifest contains absolute stage path"
@@ -131,7 +131,7 @@ exists "$stage/usr/lib/cups/filter/rastertokpsl" && fail "wrapper left behind"
 exists "$stage/usr/lib/cups/filter/rastertokpsl_amd64" && fail "vendor filter left behind"
 exists "$stage/usr/share/cups/model/Kyocera" && fail "PPD directory left behind"
 exists "$stage/etc/udev/rules.d/60-kyocera-gdi-mfp.rules" && fail "udev rule left behind"
-exists "$stage/usr/local/kyocera" && fail "state directory left behind"
+exists "$stage/var/lib/kyocera-gdi-mfp" && fail "state directory left behind"
 [ "$(cat "$stage/etc/sane.d/dll.conf")" = "other" ] || fail "dll.conf not restored to original"
 [ "$(cat "$stage/etc/sane.d/kyocera.conf")" = "preserved" ] || fail "pre-existing kyocera.conf not restored"
 
@@ -143,7 +143,8 @@ mkdir -p "$rerun/etc/sane.d"
 printf 'ORIGINAL\n' >"$rerun/etc/sane.d/kyocera.conf"
 run_install "$rerun" || fail "first install failed"
 run_install "$rerun" || fail "second install failed"
-[ "$(sort "$rerun/usr/local/kyocera/manifest" | uniq -d | wc -l)" = 0 ] || fail "manifest has duplicate entries after re-run"
+exists "$rerun/var/lib/kyocera-gdi-mfp/manifest" || fail "no manifest after re-run"
+[ "$(sort "$rerun/var/lib/kyocera-gdi-mfp/manifest" | uniq -d | wc -l)" = 0 ] || fail "manifest has duplicate entries after re-run"
 run_uninstall "$rerun" || fail "uninstall after re-run failed"
 [ "$(cat "$rerun/etc/sane.d/kyocera.conf")" = "ORIGINAL" ] ||
     fail "original kyocera.conf lost after re-run (got: $(cat "$rerun/etc/sane.d/kyocera.conf" 2>/dev/null))"
@@ -167,8 +168,8 @@ pre="$tmp/pre-dll"
 mkdir -p "$pre/etc/sane.d"
 printf 'kyocera\n' >"$pre/etc/sane.d/dll.conf"
 run_install "$pre" || fail "install with pre-existing dll line failed"
-exists "$pre/usr/local/kyocera/manifest" || fail "no manifest"
-grep -qxF '@dll.conf-line kyocera' "$pre/usr/local/kyocera/manifest" &&
+exists "$pre/var/lib/kyocera-gdi-mfp/manifest" || fail "no manifest"
+grep -qxF '@dll.conf-line kyocera' "$pre/var/lib/kyocera-gdi-mfp/manifest" &&
     fail "marker written although dll.conf already had kyocera"
 run_uninstall "$pre" || fail "uninstall failed"
 grep -qx 'kyocera' "$pre/etc/sane.d/dll.conf" || fail "pre-existing dll.conf line removed"
@@ -248,16 +249,33 @@ run_uninstall "$fresh" || fail "second uninstall failed"
     fail "user PPD not restored after reinstall cycle"
 
 # --------------------------------------------------------------------------
-# Legacy install (scanner dir, no manifest): replaced, never restored.
+# Legacy tree (earlier release): identical files and earlier wrapper are
+# replaced without backups, so uninstall leaves nothing and restores nothing
+# stale.  Scanner scratch files must not change this behaviour.
 # --------------------------------------------------------------------------
 legacy="$tmp/legacy"
-mkdir -p "$legacy/usr/local/kyocera/scanner" "$legacy/usr/share/cups/model/Kyocera"
-printf 'old vendor ppd\n' >"$legacy/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd"
-run_install "$legacy" --print-only || fail "install over legacy failed: $(cat "$tmp/out.log")"
-grep -q 'earlier install without manifest' "$tmp/out.log" || fail "no legacy note"
+arch=x86_64-linux-gnu
+[ "$(uname -m)" = x86_64 ] || arch=i386-linux-gnu
+mkdir -p "$legacy/usr/share/cups/model/Kyocera" "$legacy/usr/lib/cups/filter" \
+    "$legacy/usr/lib/$arch/sane" "$legacy/etc/sane.d" "$legacy/usr/local/kyocera/scanner"
+printf 'user-scan\n' >"$legacy/usr/local/kyocera/scanner/page.bin"
+printf '*PPD-Adobe: "4.3"\n' >"$legacy/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd"
+printf '#!/bin/bash\nexit 0\n' >"$legacy/usr/lib/cups/filter/rastertokpsl_amd64"
+git -C "$repo" show 9addd37:files/rastertokpsl >"$legacy/usr/lib/cups/filter/rastertokpsl" 2>/dev/null ||
+    printf 'old wrapper\n' >"$legacy/usr/lib/cups/filter/rastertokpsl"
+printf 'libkmip\n' >"$legacy/usr/lib/$arch/libkmip.so.1.0.705"
+ln -s libkmip.so.1.0.705 "$legacy/usr/lib/$arch/libkmip.so.1"
+printf 'sane\n' >"$legacy/usr/lib/$arch/sane/libsane-kyocera.so.1.0.24"
+ln -s libsane-kyocera.so.1.0.24 "$legacy/usr/lib/$arch/sane/libsane-kyocera.so.1"
+printf 'usb 0x0482 0x0496\n' >"$legacy/etc/sane.d/kyocera.conf"
+run_install "$legacy" || fail "install over legacy tree failed: $(cat "$tmp/out.log")"
+! compgen -G "$legacy/var/lib/kyocera-gdi-mfp/backup-*" >/dev/null ||
+    fail "legacy files were backed up"
 run_uninstall "$legacy" || fail "uninstall after legacy install failed"
-exists "$legacy/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd" &&
-    fail "stale legacy PPD restored by uninstall"
+exists "$legacy/usr/lib/cups/filter/rastertokpsl" && fail "legacy wrapper restored"
+exists "$legacy/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd" && fail "legacy PPD restored"
+exists "$legacy/usr/lib/$arch/libkmip.so.1" && fail "dangling libkmip link restored"
+[ "$(cat "$legacy/usr/local/kyocera/scanner/page.bin")" = "user-scan" ] || fail "scan file touched"
 
 # --------------------------------------------------------------------------
 # Uninstall on a system that was never installed succeeds.

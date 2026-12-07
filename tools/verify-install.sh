@@ -259,8 +259,8 @@ fi
 
 # --------------------------------------------------------------------------
 section "installer state"
-if [ -f /usr/local/kyocera/manifest ]; then
-    ok "install manifest present ($(wc -l </usr/local/kyocera/manifest) entries): current installer"
+if [ -f /var/lib/kyocera-gdi-mfp/manifest ]; then
+    ok "install manifest present ($(wc -l </var/lib/kyocera-gdi-mfp/manifest) entries): current installer"
 else
     warn "no install manifest: installed by an older version; uninstall will be name-based"
 fi

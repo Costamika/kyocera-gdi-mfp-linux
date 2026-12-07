@@ -13,5 +13,7 @@ jobs:
         run: bash tests/test_wrapper.sh
       - name: installer tests
         run: bash tests/test_install.sh
+      - name: shellcheck
+        run: shellcheck -S warning install.sh files/rastertokpsl tests/test_install.sh tests/test_wrapper.sh tools/verify-install.sh packaging/build-deb.sh
       - name: scripts parse
         run: bash -n install.sh && bash -n files/rastertokpsl && bash -n tests/test_wrapper.sh && bash -n tests/test_install.sh && bash -n tools/verify-install.sh

@@ -65,13 +65,17 @@ Requirements: `cups`, `cups-client`, `curl`, `unzip`, `ghostscript`
 32/64-bit x86 only; other architectures are rejected before downloading.
 
 The installer records every file it creates in
-`/usr/local/kyocera/manifest`. `--uninstall` removes only those files, restores
+`/var/lib/kyocera-gdi-mfp/manifest`. `--uninstall` removes only those files, restores
 config files it overwrote from a backup, and removes the scanner scratch
 directory when it is empty (non-empty scan leftovers are kept).
 
 Both archives are downloaded and checksum-verified before anything is written
 to the system, so a failed download does not leave a half-installed driver.
 Installing again over an existing installation keeps the original backups.
+A file that already equals the one being installed (or an earlier release of
+this wrapper) is not backed up, so uninstall never restores our own old copies.
+Installer state lives in `/var/lib/kyocera-gdi-mfp/`, separate from the scanner
+scratch directory.
 
 ## Use
 
