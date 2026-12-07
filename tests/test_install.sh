@@ -173,6 +173,19 @@ rm -f "$cd_/etc/sane.d/kyocera.conf"
 run_uninstall "$cd_" || fail "uninstall after user deleted our file failed"
 [ "$(cat "$cd_/etc/sane.d/kyocera.conf")" = ORIG ] || fail "original not restored after user deleted our file"
 
+# An installed symlink replaced by a link with another target: the new link
+# stays, the conflict is recorded in the manifest, uninstall exits with 3.
+cs="$tmp/conflict-link-target"; mkdir -p "$cs/usr/lib/x86_64-linux-gnu/sane" "$cs/opt/other"
+run_install "$cs" || fail "install for link-target conflict failed"
+lk="$cs/usr/lib/x86_64-linux-gnu/libkmip.so.1"
+ln -sfn /opt/other/libkmip-user.so "$lk"
+rc=0; run_uninstall "$cs" || rc=$?
+[ "$rc" = 3 ] || fail "replaced link target: expected 3, got $rc"
+[ "$(readlink "$lk")" = /opt/other/libkmip-user.so ] || fail "replacement link was removed or retargeted"
+grep -q 'no longer our symbolic link' "$tmp/out.log" || fail "no conflict diagnostic for link"
+grep -qxF $'link\t/usr/lib/x86_64-linux-gnu/libkmip.so.1\tlibkmip.so.1.0.705' "$cs/var/lib/kyocera-gdi-mfp/manifest" ||
+    fail "conflict not recorded in the manifest"
+
 # An installed symlink the user replaced with a regular file is a conflict too.
 cl="$tmp/conflict-link"; mkdir -p "$cl/usr/lib/x86_64-linux-gnu/sane"
 run_install "$cl" || fail "install for link-conflict test failed"
