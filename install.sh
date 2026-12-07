@@ -29,8 +29,27 @@ ROOT="${ROOT%/}"
 
 # USB IDs of the MFP models whose scanner interface needs udev access.
 MODEL_PIDS="0495 0496 0497 0498 04fd 04fe 04ff"
-# sha256 of wrapper releases shipped earlier; replacing one of them needs no backup.
-KNOWN_PREVIOUS_WRAPPER_SHA256="3360ee80d1c59a62257ec48a0faa8455e9c72ba6065292802e497da0a11dd24d dd4b3195590d4da990e7625a4e27fc48df54bdce04502ce99299947b418f50eb"
+# sha256 of wrapper releases shipped earlier.  Replacing one of them needs no
+# backup: it is our own file.
+KNOWN_PREVIOUS_WRAPPER_SHA256="3360ee80d1c59a62257ec48a0faa8455e9c72ba6065292802e497da0a11dd24d dd4b3195590d4da990e7625a4e27fc48df54bdce04502ce99299947b418f50eb d6574e7a2466ee64b8c44260979bdfd50b9c5138e0a7e922766f431c60047474"
+# sha256 of every file an earlier release (this installer or its predecessor
+# script) wrote to the system.  Used only when no manifest exists: a file is
+# removed only if its bytes are one of these, never because of its name.
+KNOWN_PAYLOAD_SHA256="$KNOWN_PREVIOUS_WRAPPER_SHA256 \
+4aaf98a62db15f960847df8e836a07e0c8ecce5115033f174b652157242e027a \
+db60f9cc3522f06673d05e50a51d968d31c2d4bc3e249a38ef38115ff28532af \
+8c0541d42aa17b3923bb0a764f5cb3ef730e23a13843dea5becfa1b8901f84c4 \
+483a65d6b18e0d07456304d7d6582b46638ca2e44b177a6c822e90624b2526a7 \
+3ffdacae3b65b616bcd60b4c30e4e2cfb796dfc07956fb872e11284716fcded5 \
+cd71e02dce962e50ac93b11fa2665384cb3250f920d7530abb60f8a6c5ecd377 \
+6e41448d7430652e3939e4aeab461003e793146c7ff2e376853bc71c8dde3fb8 \
+e8f5c513a5e94595eb5ccd3b1524610395d4909da0cc4dddf9dd355aa4abafa5 \
+3520fb5d457e5e45b4155e2a09722ace11abaa705dbc0bb7d2558f58f9b8ffdc \
+0c935561d7773dacd0c9d6af1cafef45b4d770e10c68bbe2cfda5510712e6e6e \
+26e3308ed925a3648e1e6ebcc11e61bed721a4501a7f8a9e4568bb5f0b1edf5f \
+64cb6b100233f429dd373ffee211770da7ae7153d16a71a9e5fe8709671bdea5 \
+ba44b6d316d3b63d3ba6b1a7550cdb82c2aa346bd7b0508267350b35c80e87be \
+5f2f6583400d1b290be9726d5de5b859570885e87b028844d1f7d9d8d94ca0d7"
 # Installer state lives apart from the scanner scratch directory, so leftover
 # scans never affect how the installer behaves.
 STATE_DIR="$ROOT/var/lib/kyocera-gdi-mfp"
@@ -41,8 +60,6 @@ LPSTAT="${LPSTAT:-lpstat}"
 LPADMIN="${LPADMIN:-lpadmin}"
 BACKUP_NAME_RE='^backup-[0-9]{8}-[0-9]{6}-[0-9]{9}$'
 SCANNER_DIR="$ROOT/usr/local/kyocera/scanner"
-# sha256 of wrapper releases that earlier versions of this installer shipped.
-# Replacing one of them does not need a backup: it is our own file.
 QUEUE=""
 PPD_NAME=""
 
@@ -355,16 +372,29 @@ fetch() {
 # Uninstall
 # --------------------------------------------------------------------------
 legacy_remove() {
-    echo "warning: no install manifest found; removing known file names" >&2
-    rm -f "$ROOT"/usr/lib/cups/filter/rastertokpsl{,_amd64}
-    rm -f "$ROOT"/usr/share/cups/model/Kyocera/Kyocera_FS-*GDI.ppd
-    rm -f "$ROOT"/etc/sane.d/kyocera.conf "$ROOT"/etc/sane.d/kyocera_gdi_a3.conf
-    rm -f "$ROOT"/usr/lib/*/sane/libsane-kyocera.so.1{,.0.24}
-    rm -f "$ROOT"/usr/lib/*/libkmip.so.1{,.0.705}
-    rm -f "$ROOT"/etc/udev/rules.d/60-kyocera-gdi-mfp.rules
-    rm -f "$ROOT"/etc/tmpfiles.d/kyocera-scanner.conf
-    if [ -f "$ROOT/etc/sane.d/dll.conf" ]; then
-        sed -i '/^kyocera$/d' "$ROOT/etc/sane.d/dll.conf"
+    local f l sum
+    echo "note: no manifest found; removing only files whose content matches earlier releases" >&2
+    for f in "$ROOT"/usr/lib/cups/filter/rastertokpsl "$ROOT"/usr/lib/cups/filter/rastertokpsl_amd64 \
+        "$ROOT"/usr/share/cups/model/Kyocera/Kyocera_FS-*GDI.ppd \
+        "$ROOT"/usr/lib/*/libkmip.so.1.0.705 "$ROOT"/usr/lib/*/sane/libsane-kyocera.so.1.0.24 \
+        "$ROOT"/etc/sane.d/kyocera.conf "$ROOT"/etc/udev/rules.d/60-kyocera-gdi-mfp.rules \
+        "$ROOT"/etc/udev/rules.d/60-kyocera-fs1120mfp.rules "$ROOT"/etc/tmpfiles.d/kyocera-scanner.conf; do
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        sum="$(sha256sum "$f" | cut -d' ' -f1)"
+        if [[ " $KNOWN_PAYLOAD_SHA256 " == *" $sum "* ]]; then
+            rm -f "$f"
+        else
+            echo "kept (not a file of an earlier release): $f" >&2
+        fi
+    done
+    for l in "$ROOT"/usr/lib/*/libkmip.so.1 "$ROOT"/usr/lib/*/sane/libsane-kyocera.so.1; do
+        [ -L "$l" ] || continue
+        case "$(readlink "$l")" in
+        libkmip.so.1.0.705 | libsane-kyocera.so.1.0.24) rm -f "$l" ;;
+        esac
+    done
+    if [ -f "$ROOT/etc/sane.d/dll.conf" ] && grep -qx 'kyocera' "$ROOT/etc/sane.d/dll.conf"; then
+        echo "note: $ROOT/etc/sane.d/dll.conf still lists 'kyocera'; remove that line if an earlier installer added it" >&2
     fi
 }
 

@@ -497,6 +497,49 @@ grep -q 'dll.conf not found' "$tmp/out.log" || fail "no warning without dll.conf
 grep -q $'^dll\tkyocera' "$sn/var/lib/kyocera-gdi-mfp/manifest" && fail "dll record without dll.conf"
 
 # --------------------------------------------------------------------------
+# Legacy cleanup (no manifest): only files whose bytes match an earlier
+# release are removed.  Same names with other content are kept.
+# --------------------------------------------------------------------------
+lg="$tmp/legacy-known"; arch=x86_64-linux-gnu; [ "$(uname -m)" = x86_64 ] || arch=i386-linux-gnu
+mkdir -p "$lg/usr/lib/cups/filter" "$lg/usr/share/cups/model/Kyocera" "$lg/etc/sane.d" \
+    "$lg/etc/udev/rules.d" "$lg/etc/tmpfiles.d" "$lg/usr/lib/$arch/sane"
+cp "$repo/tests/fixtures/rastertokpsl.9cbb6ca" "$lg/usr/lib/cups/filter/rastertokpsl"
+printf 'some other filter\n' >"$lg/usr/lib/cups/filter/rastertokpsl_amd64"
+printf '*PPD-Adobe: "4.3"\n# edited by hand\n' >"$lg/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd"
+printf '# Kyocera FS-1120MFP: printer interface is claimed by CUPS/libusb (root),\n# vendor-specific scanner interface needs user access for SANE.\nSUBSYSTEM=="usb", ATTR{idVendor}=="0482", ATTR{idProduct}=="0496", MODE="0660", GROUP="lp", TAG+="uaccess"\n' \
+    >"$lg/etc/udev/rules.d/60-kyocera-fs1120mfp.rules"
+printf '# Kyocera SANE backend writes temporary page data here (world-writable by design).\n# Purge leftovers daily so scanned documents do not linger.\nd /usr/local/kyocera/scanner 1777 root root 1d\n' \
+    >"$lg/etc/tmpfiles.d/kyocera-scanner.conf"
+printf 'user udev rule\n' >"$lg/etc/udev/rules.d/60-kyocera-gdi-mfp.rules"
+printf 'my own scanner config\n' >"$lg/etc/sane.d/kyocera.conf"
+printf 'libkmip\n' >"$lg/usr/lib/$arch/libkmip.so.1.0.705"
+ln -s libkmip.so.1.0.705 "$lg/usr/lib/$arch/libkmip.so.1"
+printf 'kyocera\n' >"$lg/etc/sane.d/dll.conf"
+run_uninstall "$lg" || fail "legacy cleanup failed: $(cat "$tmp/out.log")"
+exists "$lg/usr/lib/cups/filter/rastertokpsl" && fail "known earlier wrapper not removed"
+exists "$lg/etc/udev/rules.d/60-kyocera-fs1120mfp.rules" && fail "known earlier udev rule not removed"
+exists "$lg/etc/tmpfiles.d/kyocera-scanner.conf" && fail "known earlier tmpfiles rule not removed"
+exists "$lg/usr/lib/$arch/libkmip.so.1" && fail "earlier libkmip link not removed"
+[ -f "$lg/usr/lib/cups/filter/rastertokpsl_amd64" ] || fail "unknown filter removed"
+[ -f "$lg/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd" ] || fail "edited PPD removed"
+[ -f "$lg/etc/udev/rules.d/60-kyocera-gdi-mfp.rules" ] || fail "unrelated udev rule removed"
+[ "$(cat "$lg/etc/sane.d/kyocera.conf")" = "my own scanner config" ] || fail "foreign kyocera.conf removed"
+grep -q 'still lists' "$tmp/out.log" || fail "no note about dll.conf"
+
+# Repeated uninstall must not touch a foreign file that appeared in between.
+rep="$tmp/repeat"; mkdir -p "$rep/etc/sane.d"
+run_install "$rep" || fail "install for repeat test failed"
+run_uninstall "$rep" || fail "first uninstall failed"
+printf 'other-package config\n' >"$rep/etc/sane.d/kyocera.conf"
+run_uninstall "$rep" || fail "second uninstall failed"
+[ "$(cat "$rep/etc/sane.d/kyocera.conf")" = "other-package config" ] || fail "repeated uninstall deleted a foreign file"
+
+# Uninstall on a system never installed by us leaves user files alone.
+nv="$tmp/never"; mkdir -p "$nv/etc/sane.d"; printf 'mine\n' >"$nv/etc/sane.d/kyocera.conf"
+run_uninstall "$nv" || fail "uninstall on clean system failed"
+[ "$(cat "$nv/etc/sane.d/kyocera.conf")" = mine ] || fail "clean-system uninstall removed a user file"
+
+# --------------------------------------------------------------------------
 # Uninstall on a system that was never installed succeeds.
 # --------------------------------------------------------------------------
 empty="$tmp/empty"
