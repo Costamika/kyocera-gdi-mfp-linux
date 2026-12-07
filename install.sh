@@ -524,6 +524,24 @@ restore_replaced() {
     cp -a "$src" "$p"
 }
 
+# Every backup a restore needs must exist and match its recorded identity.
+# Checked before anything is removed, so a damaged backup stops the uninstall
+# while the queues and installed files are still in place.
+verify_backups() {
+    local type a b c d bdir f
+    bdir="$STATE_DIR/$(manifest_backup_name)"
+    while IFS=$'\t' read -r type a b c d; do
+        [ "$type" = replaced ] || continue
+        f="$bdir/$b"
+        if [ ! -e "$f" ] && [ ! -L "$f" ]; then
+            die "backup of $a is missing ($f); nothing was removed"
+        fi
+        if [ "$(object_id "$f")" != "$c" ]; then
+            die "backup of $a is damaged ($f does not match its record); nothing was removed"
+        fi
+    done < <(tail -n +2 "$MANIFEST")
+}
+
 # Uninstall the manifest records.  A path whose object no longer matches what
 # was recorded is not touched: it is copied to the conflicts directory, its
 # record is kept, and the uninstall finishes with exit status 3.
@@ -606,6 +624,7 @@ do_uninstall() {
         esac
     done < <(tail -n +2 "$MANIFEST")
 
+    verify_backups
     uninstall_queues
 
     log "removing installed files"

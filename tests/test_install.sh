@@ -685,6 +685,53 @@ mk_manifest "$al" $'file\t/etc/sane.d/kyocera.conf\t?'
 run_uninstall "$al" || fail "managed path rejected"
 
 # --------------------------------------------------------------------------
+# Backup integrity: when a backup needed for a restore is missing or damaged,
+# uninstall stops before touching the queue or any installed file.
+# --------------------------------------------------------------------------
+mk_backup_state() { # STAGE: queue, installed wrapper, replaced kyocera.conf with backup
+    local st="$1" bname=backup-20260101-000000-000000000 orig iid
+    mkdir -p "$st/etc/sane.d" "$st/usr/lib/cups/filter" "$st/var/lib/kyocera-gdi-mfp/$bname"
+    printf 'installed wrapper\n' >"$st/usr/lib/cups/filter/rastertokpsl"
+    printf 'installed kyocera\n' >"$st/etc/sane.d/kyocera.conf"
+    printf 'ORIG\n' >"$st/var/lib/kyocera-gdi-mfp/$bname/b0001"
+    orig="$(printf 'ORIG\n' | sha256sum | cut -d' ' -f1)"
+    iid="$(printf 'installed kyocera\n' | sha256sum | cut -d' ' -f1)"
+    local wrap
+    wrap="$(printf 'installed wrapper\n' | sha256sum | cut -d' ' -f1)"
+    {
+        echo '# kyocera-gdi-mfp manifest v3'
+        printf 'backup\t%s\n' "$bname"
+        printf 'file\t/usr/lib/cups/filter/rastertokpsl\t%s\n' "$wrap"
+        printf 'replaced\t/etc/sane.d/kyocera.conf\tb0001\t%s\t%s\n' "$orig" "$iid"
+        printf 'queue\tKyocera_FS-1120MFP\n'
+    } >"$st/var/lib/kyocera-gdi-mfp/manifest"
+}
+assert_untouched() { # STAGE, message
+    exists "$1/usr/lib/cups/filter/rastertokpsl" || fail "$2: installed file removed"
+    grep -qxF Kyocera_FS-1120MFP "$QUEUES_FILE" || fail "$2: queue removed"
+    [ ! -s "$CUPS_LOG" ] || fail "$2: CUPS was changed"
+    exists "$1/var/lib/kyocera-gdi-mfp/manifest" || fail "$2: manifest removed"
+}
+for case_name in missing corrupt dirgone; do
+    bs="$tmp/backup-$case_name"; reset_queues; mk_backup_state "$bs"
+    bdir="$bs/var/lib/kyocera-gdi-mfp/backup-20260101-000000-000000000"
+    case "$case_name" in
+    missing) rm -f "$bdir/b0001" ;;
+    corrupt) printf 'damaged\n' >"$bdir/b0001" ;;
+    dirgone) rm -rf "$bdir" ;;
+    esac
+    if run_uninstall "$bs"; then fail "$case_name backup: uninstall went ahead"; fi
+    grep -q 'nothing was removed' "$tmp/out.log" || fail "$case_name backup: no diagnostic"
+    assert_untouched "$bs" "$case_name backup"
+done
+# Once the backup is good again, the same uninstall completes.
+bs="$tmp/backup-restored"; reset_queues; mk_backup_state "$bs"
+run_uninstall "$bs" || fail "uninstall with a valid backup failed: $(cat "$tmp/out.log")"
+[ "$(cat "$bs/etc/sane.d/kyocera.conf")" = ORIG ] || fail "original not restored from backup"
+grep -qxF Kyocera_FS-1120MFP "$QUEUES_FILE" && fail "recorded queue not removed"
+exists "$bs/usr/lib/cups/filter/rastertokpsl" && fail "installed wrapper not removed"
+
+# --------------------------------------------------------------------------
 # Uninstall on a system that was never installed succeeds.
 # --------------------------------------------------------------------------
 empty="$tmp/empty"
