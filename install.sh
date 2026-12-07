@@ -124,6 +124,13 @@ ancestors_are_plain() {
     return 0
 }
 
+# Refuse to create or write anything at PATH if a symbolic link sits in its
+# parent chain (below $ROOT), so nothing lands outside the staging tree.
+ensure_writable_path() {
+    local p="$1"
+    ancestors_are_plain "$p" || die "refusing to write $p: a parent directory is a symbolic link"
+}
+
 # Validate the whole manifest before any deletion.  Any problem aborts the
 # uninstall with a diagnostic and nothing is removed.
 manifest_validate() {
@@ -214,6 +221,7 @@ save_replaced() {
 ensure_dir() {
     local mode="$1" p="$2" d m i=0 n
     local -a missing=()
+    ensure_writable_path "$p"
     d="$p"
     while [ -n "$d" ] && [ "$d" != "$ROOT" ] && [ "$d" != "/" ] && [ ! -e "$d" ] && [ ! -L "$d" ]; do
         missing=("$d" "${missing[@]}")
@@ -237,31 +245,33 @@ ensure_dir() {
 # A previous release of our own wrapper counts as "new": it is ours to remove.
 install_file() {
     local src="$1" dest="$2" mode="$3" r sum
+    ensure_writable_path "$dest"
     r="$(rel "$dest")"
-    if manifest_has_path "$r"; then
-        install -m "$mode" "$src" "$dest"
-        return 0
-    fi
-    if [ -f "$dest" ] && [ ! -L "$dest" ]; then
-        if cmp -s "$dest" "$src"; then
-            return 0
-        fi
-        sum="$(sha256sum "$dest" | cut -d' ' -f1)"
-        if [[ " $KNOWN_PREVIOUS_WRAPPER_SHA256 " == *" $sum "* ]]; then
-            manifest_add file "$r"
-        else
+    if ! manifest_has_path "$r"; then
+        if [ -f "$dest" ] && [ ! -L "$dest" ]; then
+            if cmp -s "$dest" "$src"; then
+                return 0
+            fi
+            sum="$(sha256sum "$dest" | cut -d' ' -f1)"
+            if [[ " $KNOWN_PREVIOUS_WRAPPER_SHA256 " == *" $sum "* ]]; then
+                manifest_add file "$r"
+            else
+                save_replaced "$dest"
+            fi
+        elif [ -e "$dest" ] || [ -L "$dest" ]; then
             save_replaced "$dest"
+        else
+            manifest_add file "$r"
         fi
-    elif [ -e "$dest" ] || [ -L "$dest" ]; then
-        save_replaced "$dest"
-    else
-        manifest_add file "$r"
     fi
+    # Never write through a symbolic link: replace the link itself.
+    if [ -L "$dest" ]; then rm -f "$dest"; fi
     install -m "$mode" "$src" "$dest"
 }
 
 install_link() {
     local target="$1" link="$2" r
+    ensure_writable_path "$link"
     r="$(rel "$link")"
     if manifest_has_path "$r"; then
         ln -sfn "$target" "$link"

@@ -316,6 +316,26 @@ run_uninstall "$rr" || fail "uninstall after re-run failed"
 [ "$(cat "$rr/etc/sane.d/kyocera.conf")" = ORIG ] || fail "original lost after re-run"
 
 # --------------------------------------------------------------------------
+# Symbolic links must never send a write outside the staging tree.
+# --------------------------------------------------------------------------
+sy="$tmp/symlink-escape"; ext="$tmp/external"; mkdir -p "$ext" "$sy"
+# (a) a parent directory is a link to an outside directory
+ln -s "$ext" "$sy/usr"
+if run_install "$sy"; then fail "install through a symlinked parent was accepted"; fi
+[ -z "$(find "$ext" -mindepth 1 -print -quit)" ] || fail "install wrote outside STAGE_ROOT through a parent link"
+rm -f "$sy/usr"
+
+# (b) the destination file itself is a link to an outside file
+sy2="$tmp/symlink-dest"; mkdir -p "$sy2/etc/sane.d"
+printf 'external original\n' >"$ext/victim.conf"
+ln -s "$ext/victim.conf" "$sy2/etc/sane.d/kyocera.conf"
+run_install "$sy2" || fail "install over a symlinked destination failed: $(cat "$tmp/out.log")"
+[ "$(cat "$ext/victim.conf")" = "external original" ] || fail "install wrote through a destination symlink"
+run_uninstall "$sy2" || fail "uninstall after symlink destination failed"
+[ "$(readlink "$sy2/etc/sane.d/kyocera.conf")" = "$ext/victim.conf" ] || fail "destination symlink not restored"
+[ "$(cat "$ext/victim.conf")" = "external original" ] || fail "outside file changed on uninstall"
+
+# --------------------------------------------------------------------------
 # Manifest safety: a damaged or hostile manifest must stop uninstall before
 # anything is removed, and no entry may reach outside the staging tree.
 # --------------------------------------------------------------------------
