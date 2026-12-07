@@ -36,6 +36,9 @@ KNOWN_PREVIOUS_WRAPPER_SHA256="3360ee80d1c59a62257ec48a0faa8455e9c72ba6065292802
 STATE_DIR="$ROOT/var/lib/kyocera-gdi-mfp"
 MANIFEST="$STATE_DIR/manifest"
 MANIFEST_HEADER='# kyocera-gdi-mfp manifest v2'
+LPINFO="${LPINFO:-lpinfo}"
+LPSTAT="${LPSTAT:-lpstat}"
+LPADMIN="${LPADMIN:-lpadmin}"
 BACKUP_NAME_RE='^backup-[0-9]{8}-[0-9]{6}-[0-9]{9}$'
 SCANNER_DIR="$ROOT/usr/local/kyocera/scanner"
 # sha256 of wrapper releases that earlier versions of this installer shipped.
@@ -61,6 +64,7 @@ rel() { printf '%s\n' "${1#"$ROOT"}"; }
 #   link    PATH  TARGET      symbolic link created by the installer
 #   replaced PATH NAME        pre-existing path replaced; NAME is its backup
 #   dll     kyocera           line appended to /etc/sane.d/dll.conf
+#   queue   NAME              CUPS queue created by the installer
 manifest_add() { printf '%s\n' "$(printf '%s\t' "$@" | sed 's/\t$//')" >>"$MANIFEST"; }
 
 manifest_has_path() {
@@ -134,6 +138,9 @@ manifest_validate() {
             ;;
         dll)
             [ "$a" = kyocera ] && [ -z "$b" ] || bad="invalid dll record"
+            ;;
+        queue)
+            [ -z "$b" ] && [[ "$a" =~ ^Kyocera_[A-Za-z0-9_.-]+$ ]] || bad="invalid queue record"
             ;;
         *)
             bad="unknown record type '$type'"
@@ -234,11 +241,11 @@ install_link() {
 # --------------------------------------------------------------------------
 detect_device() {
     local lines count
-    lines="$(lpinfo -v 2>/dev/null | sed 's/^direct //' | grep 'usb://Kyocera/' || true)"
+    lines="$("$LPINFO" -v 2>/dev/null | sed 's/^direct //' | grep 'usb://Kyocera/' || true)"
     if [ -z "$lines" ]; then
         echo "Kyocera USB printer not found. Connect the MFP, power it on and retry." >&2
         echo "Detected devices:" >&2
-        lpinfo -v 2>/dev/null | sed 's/^/  /' >&2 || true
+        "$LPINFO" -v 2>/dev/null | sed 's/^/  /' >&2 || true
         exit 1
     fi
     count="$(printf '%s\n' "$lines" | wc -l)"
@@ -271,10 +278,58 @@ select_ppd() {
     log "ppd:    $PPD_NAME"
 }
 
-# Lists Kyocera queues known to CUPS plus the queue derived from the device.
-known_queues() {
-    lpstat -p 2>/dev/null | awk '/^printer Kyocera_/{print $2}' || true
-    if [ -n "$QUEUE" ]; then printf '%s\n' "$QUEUE"; fi
+# CUPS helpers.  A queue is only ever removed if the manifest says we created it.
+queue_exists() { "$LPSTAT" -p "$1" >/dev/null 2>&1; }
+
+cups_running() { "$LPSTAT" -r 2>/dev/null | grep -qiE 'running|запущен'; }
+
+manifest_has_queue() {
+    [ -f "$MANIFEST" ] && awk -F'\t' -v q="$1" '$1 == "queue" && $2 == q { found = 1 } END { exit !found }' "$MANIFEST"
+}
+
+check_cups_tools() {
+    local bin
+    for bin in "$LPINFO" "$LPADMIN" "$LPSTAT"; do
+        command -v "$bin" >/dev/null 2>&1 || {
+            echo "missing required command: $bin (install cups-client)" >&2
+            exit 1
+        }
+    done
+}
+
+preflight_queue() {
+    cups_running || die "CUPS scheduler is not running; start cups and retry"
+    if queue_exists "$QUEUE" && ! manifest_has_queue "$QUEUE"; then
+        die "queue $QUEUE already exists and was not created by this installer.
+Nothing was changed. If it is yours to replace, remove it and re-run:
+  sudo lpadmin -x $QUEUE"
+    fi
+}
+
+# Create the queue, or update the one this installer already owns.
+configure_queue() {
+    if queue_exists "$QUEUE"; then
+        "$LPADMIN" -p "$QUEUE" -E -v "$DEVICE_URI" -P "$PPD"
+    else
+        "$LPADMIN" -p "$QUEUE" -E -v "$DEVICE_URI" -P "$PPD" \
+            -D "Kyocera $DEVICE_MODEL (USB)" -L "USB"
+        manifest_add queue "$QUEUE"
+    fi
+    # A single failed job must not block everything queued behind it.
+    "$LPADMIN" -p "$QUEUE" -o printer-error-policy=abort-job
+}
+
+# Remove only queues listed in the manifest.  If CUPS cannot be reached the
+# manifest is kept, so the removal can be retried.
+uninstall_queues() {
+    local type a b
+    while IFS=$'\t' read -r type a b; do
+        [ "$type" = queue ] || continue
+        cups_running || die "CUPS is not running; cannot remove queue $a; manifest kept"
+        if queue_exists "$a"; then
+            "$LPADMIN" -x "$a" || die "could not remove queue $a; manifest kept"
+        fi
+    done < <(tail -n +2 "$MANIFEST")
 }
 
 # --------------------------------------------------------------------------
@@ -346,7 +401,11 @@ restore_replaced() {
 do_uninstall() {
     if [ ! -f "$MANIFEST" ]; then
         legacy_remove
-        if [ -z "$ROOT" ]; then ldconfig; fi
+        if [ -z "$ROOT" ]; then
+            ldconfig
+            echo "note: CUPS queues were not touched (no manifest lists them)." >&2
+            echo "      If a queue named Kyocera_* is yours to remove: sudo lpadmin -x NAME" >&2
+        fi
         log "done"
         return 0
     fi
@@ -362,6 +421,8 @@ do_uninstall() {
             ;;
         esac
     done < <(tail -n +2 "$MANIFEST")
+
+    uninstall_queues
 
     log "removing installed files"
     while IFS=$'\t' read -r type a b; do
@@ -470,12 +531,7 @@ main() {
     done
 
     if [ -z "$ROOT" ]; then
-        for bin in lpinfo lpadmin lpstat; do
-            command -v "$bin" >/dev/null 2>&1 || {
-                echo "missing required command: $bin (install cups-client)" >&2
-                exit 1
-            }
-        done
+        check_cups_tools
         detect_device
     else
         DEVICE_URI="${DEVICE_URI:-usb://Kyocera/FS-1120MFP?serial=TEST}"
@@ -483,6 +539,9 @@ main() {
         QUEUE="Kyocera_${DEVICE_MODEL//[^A-Za-z0-9_.-]/_}"
     fi
     select_ppd
+    if [ -z "$ROOT" ]; then
+        preflight_queue
+    fi
 
     if [ "$ASSUME_YES" = 0 ] && [ -z "$ROOT" ] && [ -t 0 ]; then
         printf 'Install Kyocera driver for %s? [Y/n] ' "$DEVICE_MODEL"
@@ -602,17 +661,10 @@ main() {
 
     if [ -z "$ROOT" ]; then
         log "CUPS queue"
-        if lpstat -p "$QUEUE" >/dev/null 2>&1; then
-            lpadmin -p "$QUEUE" -E -v "$DEVICE_URI" -P "$PPD"
-        else
-            lpadmin -p "$QUEUE" -E -v "$DEVICE_URI" -P "$PPD" \
-                -D "Kyocera $DEVICE_MODEL (USB)" -L "USB"
-        fi
-        # A single failed job must not block everything queued behind it.
-        lpadmin -p "$QUEUE" -o printer-error-policy=abort-job
+        configure_queue
 
         log "verifying"
-        lpstat -p "$QUEUE" -v
+        "$LPSTAT" -p "$QUEUE" -v
         if [ "$PRINT_ONLY" = 0 ] && command -v scanimage >/dev/null 2>&1; then
             scanimage -L | grep -i kyocera || echo "  scanner not listed yet; replug the USB cable"
         fi

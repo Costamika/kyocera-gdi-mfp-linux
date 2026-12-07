@@ -334,7 +334,7 @@ expect_refusal() {
 mk_manifest() { # STAGE_DIR, then manifest lines (header added automatically)
     local st="$1"; shift
     mkdir -p "$st/var/lib/kyocera-gdi-mfp"
-    { echo '# kyocera-gdi-mfp manifest v2'; printf '%s\n' "$@"; } >"$st/var/lib/kyocera-gdi-mfp/manifest"
+    { echo '# kyocera-gdi-mfp manifest v2'; if [ $# -gt 0 ]; then printf '%s\n' "$@"; fi; } >"$st/var/lib/kyocera-gdi-mfp/manifest"
 }
 
 # 1. ../ traversal in a file entry
@@ -389,6 +389,112 @@ st="$tmp/m-valid"; mkdir -p "$st/usr/lib"; printf 'x\n' >"$st/usr/lib/ours"
 mk_manifest "$st" $'file\t/usr/lib/ours'
 run_uninstall "$st" || fail "valid manifest rejected: $(cat "$tmp/out.log")"
 exists "$st/usr/lib/ours" && fail "valid manifest: our file not removed"
+
+# --------------------------------------------------------------------------
+# CUPS queue ownership.  The CUPS tools are replaced by stubs that keep the
+# queue list in a file, so no real queue is ever touched.
+# --------------------------------------------------------------------------
+cq="$tmp/cups"; mkdir -p "$cq"
+export QUEUES_FILE="$cq/queues" CUPS_LOG="$cq/log" CUPS_RUNNING=1 LPINFO_DEVICES="$cq/devices"
+cat >"$cq/lpstat" <<'STUB'
+#!/bin/bash
+case "$1" in
+-r) if [ "${CUPS_RUNNING:-1}" = 1 ]; then echo "scheduler is running"; exit 0; fi; exit 1 ;;
+-p) if grep -qxF -- "$2" "$QUEUES_FILE"; then echo "printer $2 is idle."; exit 0; fi; exit 1 ;;
+*) exit 0 ;;
+esac
+STUB
+cat >"$cq/lpadmin" <<'STUB'
+#!/bin/bash
+echo "$*" >>"$CUPS_LOG"
+if [ "$1" = -x ]; then
+    grep -vxF -- "$2" "$QUEUES_FILE" >"$QUEUES_FILE.new" || true
+    mv "$QUEUES_FILE.new" "$QUEUES_FILE"
+    exit 0
+fi
+grep -qxF -- "$2" "$QUEUES_FILE" || echo "$2" >>"$QUEUES_FILE"
+exit 0
+STUB
+cat >"$cq/lpinfo" <<'STUB'
+#!/bin/bash
+cat "$LPINFO_DEVICES"
+STUB
+chmod +x "$cq/lpstat" "$cq/lpadmin" "$cq/lpinfo"
+export LPSTAT="$cq/lpstat" LPADMIN="$cq/lpadmin" LPINFO="$cq/lpinfo"
+reset_queues() { printf '%s\n' Kyocera_FS-1120MFP Kyocera_OfficeColor Kyocera_Mine >"$QUEUES_FILE"; : >"$CUPS_LOG"; CUPS_RUNNING=1; }
+
+# Q1: uninstall removes only the queue the manifest records.
+st="$tmp/q1"; mkdir -p "$st"; reset_queues
+mk_manifest "$st" $'queue\tKyocera_FS-1120MFP'
+run_uninstall "$st" || fail "queue uninstall failed: $(cat "$tmp/out.log")"
+[ "$(cat "$QUEUES_FILE")" = "$(printf 'Kyocera_OfficeColor\nKyocera_Mine')" ] || fail "user queues changed: $(cat "$QUEUES_FILE")"
+[ "$(cat "$CUPS_LOG")" = "-x Kyocera_FS-1120MFP" ] || fail "unexpected lpadmin calls: $(cat "$CUPS_LOG")"
+
+# Q2: CUPS not running -> refuse, keep manifest, change nothing.
+st="$tmp/q2"; mkdir -p "$st"; reset_queues; CUPS_RUNNING=0
+mk_manifest "$st" $'queue\tKyocera_FS-1120MFP'
+if run_uninstall "$st"; then fail "uninstall succeeded without CUPS"; fi
+exists "$st/var/lib/kyocera-gdi-mfp/manifest" || fail "manifest removed without CUPS"
+[ "$(wc -l <"$QUEUES_FILE")" = 3 ] || fail "queues changed without CUPS"
+CUPS_RUNNING=1
+
+# Q3: a manifest-less queue of the same name is never removed by uninstall.
+st="$tmp/q3"; mkdir -p "$st"; reset_queues
+mk_manifest "$st"
+run_uninstall "$st" || fail "uninstall with empty manifest failed"
+grep -qxF Kyocera_FS-1120MFP "$QUEUES_FILE" || fail "unrecorded queue removed"
+
+# Q4: install refuses to take over a queue it did not create.
+q4="$tmp/q4"; mkdir -p "$q4"; reset_queues
+if ( STAGE_ROOT="$q4" source "$repo/install.sh"; QUEUE=Kyocera_FS-1120MFP; preflight_queue ) >"$tmp/out.log" 2>&1; then
+    fail "preflight accepted a queue it did not create"
+fi
+grep -q 'was not created by this installer' "$tmp/out.log" || fail "no ownership message"
+[ "$(wc -l <"$QUEUES_FILE")" = 3 ] || fail "preflight changed queues"
+
+# Q5: install accepts a queue recorded in its own manifest.
+mkdir -p "$q4/var/lib/kyocera-gdi-mfp"; printf '%s\n' '# kyocera-gdi-mfp manifest v2' >"$q4/var/lib/kyocera-gdi-mfp/manifest"
+printf 'queue\tKyocera_FS-1120MFP\n' >>"$q4/var/lib/kyocera-gdi-mfp/manifest"
+( STAGE_ROOT="$q4" source "$repo/install.sh"; QUEUE=Kyocera_FS-1120MFP; preflight_queue ) || fail "preflight rejected own queue"
+
+# Q6: configure_queue creates and records the queue; a second run does not duplicate the record.
+q6="$tmp/q6"; mkdir -p "$q6/var/lib/kyocera-gdi-mfp"; reset_queues
+printf '%s\n' '# kyocera-gdi-mfp manifest v2' >"$q6/var/lib/kyocera-gdi-mfp/manifest"
+( STAGE_ROOT="$q6" source "$repo/install.sh"
+  QUEUE=Kyocera_FS-1025MFP; DEVICE_URI='usb://Kyocera/FS-1025MFP?serial=T'; DEVICE_MODEL=FS-1025MFP; PPD=/x.ppd
+  configure_queue ) || fail "configure_queue failed"
+grep -qxF Kyocera_FS-1025MFP "$QUEUES_FILE" || fail "queue not created"
+[ "$(grep -c $'^queue\tKyocera_FS-1025MFP$' "$q6/var/lib/kyocera-gdi-mfp/manifest")" = 1 ] || fail "queue not recorded"
+( STAGE_ROOT="$q6" source "$repo/install.sh"
+  QUEUE=Kyocera_FS-1025MFP; DEVICE_URI='usb://Kyocera/FS-1025MFP?serial=T'; DEVICE_MODEL=FS-1025MFP; PPD=/x.ppd
+  configure_queue ) || fail "configure_queue on existing queue failed"
+[ "$(grep -c $'^queue\tKyocera_FS-1025MFP$' "$q6/var/lib/kyocera-gdi-mfp/manifest")" = 1 ] || fail "duplicate queue record"
+
+# Q7: CUPS tools missing -> clear error.
+if ( export STAGE_ROOT="$tmp" LPSTAT=/nonexistent/lpstat; source "$repo/install.sh"; check_cups_tools ) >"$tmp/out.log" 2>&1; then
+    fail "missing CUPS accepted"
+fi
+grep -q 'missing required command' "$tmp/out.log" || fail "no missing-CUPS message"
+
+# Q8: printer detection: none, several, one.
+: >"$LPINFO_DEVICES"; echo 'direct hp://x' >"$LPINFO_DEVICES"
+if ( STAGE_ROOT="$tmp" source "$repo/install.sh"; detect_device ) >"$tmp/out.log" 2>&1; then
+    fail "detection accepted a missing printer"
+fi
+grep -q 'Kyocera USB printer not found' "$tmp/out.log" || fail "no not-found message"
+printf '%s\n' 'direct usb://Kyocera/FS-1120MFP?serial=A' 'direct usb://Kyocera/FS-1025MFP?serial=B' >"$LPINFO_DEVICES"
+if ( STAGE_ROOT="$tmp" source "$repo/install.sh"; detect_device ) >"$tmp/out.log" 2>&1; then
+    fail "detection accepted two printers"
+fi
+grep -q 'more than one Kyocera' "$tmp/out.log" || fail "no multiple-device message"
+echo 'direct usb://Kyocera/FS-1120MFP?serial=A' >"$LPINFO_DEVICES"
+( STAGE_ROOT="$tmp" source "$repo/install.sh"; detect_device; [ "$QUEUE" = Kyocera_FS-1120MFP ] ) || fail "single printer not detected"
+
+# Q9: no SANE configuration present: install still completes and warns.
+sn="$tmp/no-sane"; mkdir -p "$sn"
+run_install "$sn" || fail "install without dll.conf failed"
+grep -q 'dll.conf not found' "$tmp/out.log" || fail "no warning without dll.conf"
+grep -q $'^dll\tkyocera' "$sn/var/lib/kyocera-gdi-mfp/manifest" && fail "dll record without dll.conf"
 
 # --------------------------------------------------------------------------
 # Uninstall on a system that was never installed succeeds.
