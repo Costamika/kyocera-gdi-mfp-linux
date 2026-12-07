@@ -4,16 +4,39 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
-  wrapper:
-    runs-on: ubuntu-latest
+  tests:
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
       - name: wrapper tests
         run: bash tests/test_wrapper.sh
       - name: installer tests
         run: bash tests/test_install.sh
-      - name: shellcheck
+
+  lint:
+    # Separate job so a test failure never hides lint results.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: shellcheck present
+        run: |
+          command -v shellcheck
+          shellcheck --version
+      - name: shellcheck (warning level)
         run: shellcheck -S warning install.sh files/rastertokpsl tests/test_install.sh tests/test_wrapper.sh tools/verify-install.sh packaging/build-deb.sh
-      - name: scripts parse
-        run: bash -n install.sh && bash -n files/rastertokpsl && bash -n tests/test_wrapper.sh && bash -n tests/test_install.sh && bash -n tools/verify-install.sh
+      - name: bash -n
+        run: |
+          bash -n install.sh
+          bash -n files/rastertokpsl
+          bash -n tests/test_install.sh
+          bash -n tests/test_wrapper.sh
+          bash -n tools/verify-install.sh
+          bash -n packaging/build-deb.sh
