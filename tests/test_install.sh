@@ -800,6 +800,17 @@ fi
 grep -q 'nothing was changed' "$tmp/out.log" || fail "no diagnostic for missing backup"
 grep -q $'^@dll.conf-line kyocera$' "$gone/var/lib/kyocera-gdi-mfp/manifest" || fail "manifest changed by refused migration"
 
+# M7: a missing second backup must stop the migration before the first backup
+# is renamed (no partial conversion).
+part="$(mig_copy partial v1-b91ae51)"
+pbd="$(ls -d "$part"/var/lib/kyocera-gdi-mfp/backup-*)"
+printf '/usr/lib/cups/filter/rastertokpsl\tnot-there\n' >>"$pbd/restore.list"
+if ( STAGE_ROOT="$part" source "$repo/install.sh"; migrate_manifest ) 2>"$tmp/out.log"; then
+    fail "migration with a missing second backup was accepted"
+fi
+[ -f "$pbd/etc__sane.d__kyocera.conf" ] || fail "first backup renamed by a refused migration"
+[ ! -e "$pbd/b0001" ] || fail "partial rename left behind"
+
 # --------------------------------------------------------------------------
 # Uninstall on a system that was never installed succeeds.
 # --------------------------------------------------------------------------

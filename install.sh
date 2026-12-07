@@ -224,6 +224,16 @@ migrate_manifest() {
         kind=v1
     fi
 
+    bname=""
+    if [ "$kind" = v1 ]; then
+        if [ -f "$STATE_DIR/last-backup" ]; then
+            bname="$(basename "$(cat "$STATE_DIR/last-backup")")"
+        fi
+    else
+        bname="$(awk -F'\t' '$1 == "backup" { print $2; exit }' "$MANIFEST")"
+    fi
+    bdir="$STATE_DIR/$bname"
+
     # 1. Validate everything first.
     while IFS= read -r line; do
         [ -z "$line" ] && die "old manifest has an empty line; nothing was changed"
@@ -243,6 +253,16 @@ migrate_manifest() {
         fi
     done < <(if [ "$kind" = v2 ]; then tail -n +2 "$MANIFEST"; else cat "$MANIFEST"; fi)
 
+    # Backups named by a v1 restore list must all be present before anything
+    # is renamed.
+    if [ "$kind" = v1 ] && [ -n "$bname" ] && [ -f "$bdir/restore.list" ]; then
+        while IFS=$'\t' read -r a b; do
+            [ -n "$a" ] || continue
+            managed_file_path "$a" || die "old restore list names an unmanaged path ($a); nothing was changed"
+            { [ -e "$bdir/$b" ] || [ -L "$bdir/$b" ]; } || die "backup of $a is missing; nothing was changed"
+        done <"$bdir/restore.list"
+    fi
+
     # 2. Keep the previous state.
     snap="$STATE_DIR/migration-$(date +%Y%m%d-%H%M%S-%N)"
     mkdir -m 0700 "$snap"
@@ -255,15 +275,6 @@ migrate_manifest() {
     # 3. Convert.
     newm="$MANIFEST.new"
     printf '%s\n' "$MANIFEST_HEADER" >"$newm"
-    bname=""
-    if [ "$kind" = v1 ]; then
-        if [ -f "$STATE_DIR/last-backup" ]; then
-            bname="$(basename "$(cat "$STATE_DIR/last-backup")")"
-        fi
-    else
-        bname="$(awk -F'\t' '$1 == "backup" { print $2; exit }' "$MANIFEST")"
-    fi
-    bdir="$STATE_DIR/$bname"
     if [ -n "$bname" ]; then
         printf 'backup\t%s\n' "$bname" >>"$newm"
     fi
@@ -273,8 +284,6 @@ migrate_manifest() {
     if [ "$kind" = v1 ] && [ -n "$bname" ] && [ -f "$bdir/restore.list" ]; then
         while IFS=$'\t' read -r a b; do
             [ -n "$a" ] || continue
-            managed_file_path "$a" || die "old restore list names an unmanaged path ($a); nothing was changed"
-            { [ -e "$bdir/$b" ] || [ -L "$bdir/$b" ]; } || die "backup of $a is missing; nothing was changed"
             n=$((n + 1))
             rec="$(printf 'b%04d' "$n")"
             mv "$bdir/$b" "$bdir/$rec"
