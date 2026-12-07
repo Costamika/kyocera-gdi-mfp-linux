@@ -319,8 +319,9 @@ mkdir -p "$legacy/usr/share/cups/model/Kyocera" "$legacy/usr/lib/cups/filter" \
 printf 'user-scan\n' >"$legacy/usr/local/kyocera/scanner/page.bin"
 printf '*PPD-Adobe: "4.3"\n' >"$legacy/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd"
 printf '#!/bin/bash\nexit 0\n' >"$legacy/usr/lib/cups/filter/rastertokpsl_amd64"
-git -C "$repo" show 9addd37:files/rastertokpsl >"$legacy/usr/lib/cups/filter/rastertokpsl" 2>/dev/null ||
-    printf 'old wrapper\n' >"$legacy/usr/lib/cups/filter/rastertokpsl"
+cp "$repo/tests/fixtures/rastertokpsl.9addd37" "$legacy/usr/lib/cups/filter/rastertokpsl"
+[ "$(sha256sum "$legacy/usr/lib/cups/filter/rastertokpsl" | cut -d' ' -f1)" = 3360ee80d1c59a62257ec48a0faa8455e9c72ba6065292802e497da0a11dd24d ] ||
+    fail "fixture is not the earlier wrapper release"
 printf 'libkmip\n' >"$legacy/usr/lib/$arch/libkmip.so.1.0.705"
 ln -s libkmip.so.1.0.705 "$legacy/usr/lib/$arch/libkmip.so.1"
 printf 'sane\n' >"$legacy/usr/lib/$arch/sane/libsane-kyocera.so.1.0.24"
@@ -581,7 +582,7 @@ grep -q $'^dll\tkyocera' "$sn/var/lib/kyocera-gdi-mfp/manifest" && fail "dll rec
 lg="$tmp/legacy-known"; arch=x86_64-linux-gnu; [ "$(uname -m)" = x86_64 ] || arch=i386-linux-gnu
 mkdir -p "$lg/usr/lib/cups/filter" "$lg/usr/share/cups/model/Kyocera" "$lg/etc/sane.d" \
     "$lg/etc/udev/rules.d" "$lg/etc/tmpfiles.d" "$lg/usr/lib/$arch/sane"
-cp "$repo/tests/fixtures/rastertokpsl.9cbb6ca" "$lg/usr/lib/cups/filter/rastertokpsl"
+cp "$repo/tests/fixtures/rastertokpsl.9addd37" "$lg/usr/lib/cups/filter/rastertokpsl"
 printf 'some other filter\n' >"$lg/usr/lib/cups/filter/rastertokpsl_amd64"
 printf '*PPD-Adobe: "4.3"\n# edited by hand\n' >"$lg/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd"
 printf '# Kyocera FS-1120MFP: printer interface is claimed by CUPS/libusb (root),\n# vendor-specific scanner interface needs user access for SANE.\nSUBSYSTEM=="usb", ATTR{idVendor}=="0482", ATTR{idProduct}=="0496", MODE="0660", GROUP="lp", TAG+="uaccess"\n' \
