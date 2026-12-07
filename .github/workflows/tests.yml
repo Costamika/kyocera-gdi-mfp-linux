@@ -11,5 +11,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: wrapper tests
         run: bash tests/test_wrapper.sh
+      - name: installer tests
+        run: bash tests/test_install.sh
       - name: scripts parse
-        run: bash -n install.sh && bash -n files/rastertokpsl && bash -n tests/test_wrapper.sh
+        run: bash -n install.sh && bash -n files/rastertokpsl && bash -n tests/test_wrapper.sh && bash -n tests/test_install.sh && bash -n tools/verify-install.sh

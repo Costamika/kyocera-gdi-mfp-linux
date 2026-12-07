@@ -21,7 +21,7 @@ title="${3:-}"
 copies="${4:-1}"
 options="${5:-}"
 
-clean_title="$(printf '%s' "$title" | iconv -f UTF-8 -t ASCII//TRANSLIT 2>/dev/null | sed 's/[^A-Za-z0-9._ -]//g; s/^[ ._-]*//; s/[ ._-]*$//' | cut -c1-31)"
+clean_title="$(printf '%s' "$title" | (iconv -f UTF-8 -t ASCII//TRANSLIT 2>/dev/null || cat) | sed 's/[^A-Za-z0-9._ -]//g; s/^[ ._-]*//; s/[ ._-]*$//' | cut -c1-31)"
 case "$clean_title" in
     *[A-Za-z0-9]*) ;;
     *) clean_title="job" ;;

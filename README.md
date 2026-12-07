@@ -55,13 +55,19 @@ The script:
 Options:
 
 ```bash
-sudo ./install.sh --print-only   # skip the scanner driver
-sudo ./install.sh --yes          # no questions
-sudo ./install.sh --uninstall    # remove everything
+sudo ./install.sh --print-only   # skip the SANE driver, udev rule and scanner setup
+sudo ./install.sh --yes          # non-interactive (skip the confirmation prompt)
+sudo ./install.sh --uninstall    # remove the queue and files recorded in the manifest
 ```
 
 Requirements: `cups`, `cups-client`, `curl`, `unzip`, `ghostscript`
-(`cups-filters` converts documents to CUPS raster).
+(`cups-filters` converts documents to CUPS raster). The vendor drivers are
+32/64-bit x86 only; other architectures are rejected before downloading.
+
+The installer records every file it creates in
+`/usr/local/kyocera/manifest`. `--uninstall` removes only those files, restores
+config files it overwrote from a backup, and leaves the scanner scratch
+directory in place.
 
 ## Use
 
@@ -92,7 +98,7 @@ If Kyocera replaces those files, verify the new archive yourself and pass the
 URL/checksum explicitly:
 
 ```bash
-sudo PRINT_ZIP_URL=… SCAN_ZIP_URL=… ./install.sh
+sudo PRINT_ZIP_URL=… PRINT_ZIP_SHA256=… SCAN_ZIP_URL=… SCAN_ZIP_SHA256=… ./install.sh
 ```
 
 ## Known quirks of this hardware
@@ -125,6 +131,8 @@ application → CUPS → universal/texttopdf/pdftopdf/ghostscript
 install.sh                 installer / uninstaller
 files/rastertokpsl         title-sanitizing wrapper around the vendor filter
 tests/test_wrapper.sh      wrapper tests (no printer needed)
+tests/test_install.sh      install/uninstall tests using STAGE_ROOT (no printer needed)
+tools/verify-install.sh    health check of an installed system (read-only; --print-test, --scan-test opt-in)
 ```
 
 ## License
