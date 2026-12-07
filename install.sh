@@ -212,9 +212,26 @@ known_identity() {
 # v2: typed records without identities) to v3.  The state as it was is copied
 # to STATE_DIR/migration-<time> first.  Nothing changes if the old manifest
 # names a path this installer does not manage.
+# A backup file name: a plain component, no separators, no control characters,
+# not "." or "..".  Anything else could point outside the backup directory.
+backup_name_ok() {
+    [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && [[ "$1" != *..* ]]
+}
+
+# Convert a manifest written by an earlier release (v1: no header, plain paths,
+# restore.list; v2: typed records without identities) to v3.
+#
+# Order matters for an interrupted run:
+#   1. validate everything, change nothing;
+#   2. copy the whole previous state to STATE_DIR/migration-<time> (kept);
+#   3. copy the v1 backups into a NEW backup directory and verify each copy;
+#   4. write the new manifest to a temporary file and rename it over the old
+#      one (atomic on one filesystem).
+# The original backups are never moved or renamed.  If the run stops before
+# step 4 the old manifest is still the one in use.
 migrate_manifest() {
-    local header kind line type a b c snap bdir bname n rec newm f
-    local -A rl=()
+    local header kind line type a b c d snap bdir bname newbdir newbname n rec newm f src dst
+    local -A seen_path=() seen_name=()
     [ -f "$MANIFEST" ] || return 0
     header="$(head -n 1 "$MANIFEST")"
     [ "$header" = "$MANIFEST_HEADER" ] && return 0
@@ -224,6 +241,7 @@ migrate_manifest() {
         kind=v1
     fi
 
+    # 1. Validate.  Nothing is written in this step.
     bname=""
     if [ "$kind" = v1 ]; then
         if [ -f "$STATE_DIR/last-backup" ]; then
@@ -232,15 +250,19 @@ migrate_manifest() {
     else
         bname="$(awk -F'\t' '$1 == "backup" { print $2; exit }' "$MANIFEST")"
     fi
+    if [ -n "$bname" ] && ! [[ "$bname" =~ $BACKUP_NAME_RE ]]; then
+        die "old manifest names an invalid backup directory ($bname); nothing was changed"
+    fi
     bdir="$STATE_DIR/$bname"
 
-    # 1. Validate everything first.
     while IFS= read -r line; do
         [ -z "$line" ] && die "old manifest has an empty line; nothing was changed"
         if [ "$kind" = v1 ]; then
             [ "$line" = '@dll.conf-line kyocera' ] && continue
             managed_file_path "$line" || managed_dir_path "$line" ||
                 die "old manifest names an unmanaged path ($line); nothing was changed"
+            [ -n "${seen_path[$line]:-}" ] && die "old manifest repeats $line; nothing was changed"
+            seen_path[$line]=1
         else
             IFS=$'\t' read -r type a b c <<<"$line"
             case "$type" in
@@ -250,15 +272,26 @@ migrate_manifest() {
                 die "old manifest names an unmanaged path ($a); nothing was changed" ;;
             *) die "old manifest has an unknown record ($type); nothing was changed" ;;
             esac
+            if [ "$type" = replaced ]; then
+                [[ "$b" =~ ^b[0-9]{4}$ ]] || die "old manifest has an invalid backup name ($b); nothing was changed"
+                [ -n "${seen_name[$b]:-}" ] && die "old manifest repeats backup name $b; nothing was changed"
+                seen_name[$b]=1
+                { [ -e "$bdir/$b" ] || [ -L "$bdir/$b" ]; } || die "backup of $a is missing; nothing was changed"
+            fi
         fi
     done < <(if [ "$kind" = v2 ]; then tail -n +2 "$MANIFEST"; else cat "$MANIFEST"; fi)
 
-    # Backups named by a v1 restore list must all be present before anything
-    # is renamed.
+    seen_path=()
+    seen_name=()
     if [ "$kind" = v1 ] && [ -n "$bname" ] && [ -f "$bdir/restore.list" ]; then
         while IFS=$'\t' read -r a b; do
-            [ -n "$a" ] || continue
+            [ -n "$a" ] || die "old restore list has an empty path; nothing was changed"
             managed_file_path "$a" || die "old restore list names an unmanaged path ($a); nothing was changed"
+            backup_name_ok "$b" || die "old restore list has an invalid backup name for $a ($b); nothing was changed"
+            [ -n "${seen_path[$a]:-}" ] && die "old restore list repeats $a; nothing was changed"
+            [ -n "${seen_name[$b]:-}" ] && die "old restore list repeats backup name $b; nothing was changed"
+            seen_path[$a]=1
+            seen_name[$b]=1
             { [ -e "$bdir/$b" ] || [ -L "$bdir/$b" ]; } || die "backup of $a is missing; nothing was changed"
         done <"$bdir/restore.list"
     fi
@@ -272,32 +305,45 @@ migrate_manifest() {
     done
     log "migrating manifest from $kind; previous state saved in $snap"
 
-    # 3. Convert.
+    # 3. v1 backups go into a new directory; each copy is verified.
+    newbname="$bname"
+    newbdir="$bdir"
     newm="$MANIFEST.new"
-    printf '%s\n' "$MANIFEST_HEADER" >"$newm"
-    if [ -n "$bname" ]; then
-        printf 'backup\t%s\n' "$bname" >>"$newm"
-    fi
-
-    # v1 keeps backups in restore.list: give each a numbered name.
+    rm -f "$newm"
     n=0
     if [ "$kind" = v1 ] && [ -n "$bname" ] && [ -f "$bdir/restore.list" ]; then
+        newbname="backup-$(date +%Y%m%d-%H%M%S-%N)"
+        newbdir="$STATE_DIR/$newbname"
+        mkdir -m 0700 "$newbdir" || die "could not create $newbdir; nothing was changed"
         while IFS=$'\t' read -r a b; do
-            [ -n "$a" ] || continue
             n=$((n + 1))
             rec="$(printf 'b%04d' "$n")"
-            mv "$bdir/$b" "$bdir/$rec"
-            rl[$a]="$rec"
-            printf 'replaced\t%s\t%s\t%s\t%s\n' "$a" "$rec" "$(object_id "$bdir/$rec")" \
-                "$(known_identity "$ROOT$a")" >>"$newm"
+            src="$bdir/$b"
+            dst="$newbdir/$rec"
+            if ! cp -a "$src" "$dst" 2>/dev/null || [ "$(object_id "$src")" != "$(object_id "$dst")" ]; then
+                rm -rf "$newbdir" "$newm.map"
+                die "could not copy the backup of $a; nothing was changed"
+            fi
+            printf '%s\t%s\n' "$a" "$rec" >>"$newm.map"
         done <"$bdir/restore.list"
     fi
 
+    # 4. Build the new manifest and switch to it in one rename.
+    printf '%s\n' "$MANIFEST_HEADER" >"$newm"
+    if [ -n "$newbname" ]; then
+        printf 'backup\t%s\n' "$newbname" >>"$newm"
+    fi
     if [ "$kind" = v1 ]; then
+        if [ -f "$newm.map" ]; then
+            while IFS=$'\t' read -r a rec; do
+                printf 'replaced\t%s\t%s\t%s\t%s\n' "$a" "$rec" "$(object_id "$newbdir/$rec")" \
+                    "$(known_identity "$ROOT$a")" >>"$newm"
+            done <"$newm.map"
+        fi
         while IFS= read -r line; do
             if [ "$line" = '@dll.conf-line kyocera' ]; then
                 printf 'dll\tkyocera\n' >>"$newm"
-            elif [ -n "${rl[$line]:-}" ]; then
+            elif [ -f "$newm.map" ] && awk -F'\t' -v p="$line" '$1 == p { f = 1 } END { exit !f }' "$newm.map"; then
                 :
             elif [ -L "$ROOT$line" ]; then
                 printf 'link\t%s\t%s\n' "$line" "$(readlink "$ROOT$line")" >>"$newm"
@@ -318,11 +364,12 @@ migrate_manifest() {
             esac
         done < <(tail -n +2 "$MANIFEST")
     fi
-
-    mv "$newm" "$MANIFEST"
-    rm -f "$STATE_DIR/last-backup" "$bdir/restore.list"
+    rm -f "$newm.map"
+    mv -f "$newm" "$MANIFEST"
+    rm -f "$STATE_DIR/last-backup"
     echo "note: manifest converted to v3; unverified identities are '?'" >&2
 }
+
 
 # Validate the whole manifest before any deletion.  Any problem aborts the
 # uninstall with a diagnostic and nothing is removed.

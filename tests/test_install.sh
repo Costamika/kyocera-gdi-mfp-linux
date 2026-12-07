@@ -776,7 +776,11 @@ mf="$v1/var/lib/kyocera-gdi-mfp/manifest"
 grep -qxF $'replaced\t/etc/sane.d/kyocera.conf\tb0001\t'"$ORIG_SUM"$'\t?' "$mf" || fail "v1 replaced record wrong: $(grep replaced "$mf")"
 grep -qxF $'dll\tkyocera' "$mf" || fail "v1 dll marker not converted"
 grep -q $'^file\t/usr/lib/cups/filter/rastertokpsl\t' "$mf" || fail "v1 file record missing"
-[ -f "$v1/var/lib/kyocera-gdi-mfp/backup-20261207-101642-279631104/b0001" ] || fail "v1 backup not renamed to b0001"
+newb="$(awk -F'\t' '$1 == "backup" { print $2 }' "$mf")"
+[ "$newb" != backup-20261207-101642-279631104 ] || fail "v1 migration reused the original backup directory"
+[ -f "$v1/var/lib/kyocera-gdi-mfp/$newb/b0001" ] || fail "v1 backup copy b0001 missing in the new directory"
+[ -f "$v1/var/lib/kyocera-gdi-mfp/backup-20261207-101642-279631104/etc__sane.d__kyocera.conf" ] ||
+    fail "original v1 backup was moved"
 [ ! -e "$v1/var/lib/kyocera-gdi-mfp/last-backup" ] || fail "last-backup pointer kept"
 snap="$(find "$v1/var/lib/kyocera-gdi-mfp" -maxdepth 1 -name 'migration-*' -type d)"
 [ -n "$snap" ] && grep -q '@dll.conf-line kyocera' "$snap/manifest" || fail "previous state not saved"
@@ -834,6 +838,80 @@ if ( STAGE_ROOT="$part" source "$repo/install.sh"; migrate_manifest ) 2>"$tmp/ou
 fi
 [ -f "$pbd/etc__sane.d__kyocera.conf" ] || fail "first backup renamed by a refused migration"
 [ ! -e "$pbd/b0001" ] || fail "partial rename left behind"
+
+# --------------------------------------------------------------------------
+# Migration path traversal: a backup name in an old restore list must be a
+# plain file name inside the backup directory.  A hostile name must neither
+# be used nor move anything outside the directory.
+# --------------------------------------------------------------------------
+pt_try() { # LABEL, restore-list NAME value: refused, nothing outside touched
+    local label="$1" name="$2" pt sentinel_sum mf_sum
+    pt="$(mig_copy "trav-$label" v1-b91ae51)"
+    local st="$pt/var/lib/kyocera-gdi-mfp"
+    local bdir
+    bdir="$(ls -d "$st"/backup-*)"
+    # Outside-the-directory file a traversal would reach from the backup dir.
+    printf 'precious\n' >"$st/victim"
+    sentinel_sum="$(sha256sum "$st/victim" | cut -d' ' -f1)"
+    printf '/etc/sane.d/kyocera.conf\t%s\n' "$name" >"$bdir/restore.list"
+    mf_sum="$(sha256sum "$st/manifest" | cut -d' ' -f1)"
+    if ( STAGE_ROOT="$pt" source "$repo/install.sh"; migrate_manifest ) 2>"$tmp/out.log"; then
+        fail "$label: migration accepted hostile backup name '$name'"
+    fi
+    [ "$(sha256sum "$st/victim" | cut -d' ' -f1)" = "$sentinel_sum" ] || fail "$label: file outside the backup directory changed"
+    [ -f "$st/victim" ] || fail "$label: file outside the backup directory moved"
+    [ "$(sha256sum "$st/manifest" | cut -d' ' -f1)" = "$mf_sum" ] || fail "$label: manifest changed"
+    [ -z "$(find "$st" -maxdepth 1 -name 'migration-*' -print -quit)" ] || fail "$label: snapshot made for refused migration"
+    [ -f "$bdir/etc__sane.d__kyocera.conf" ] || fail "$label: original backup moved"
+}
+pt_try dotdot    '../victim'
+pt_try dotdot2   '../../victim'
+pt_try absolute  '/etc/passwd'
+pt_try slash     'sub/x'
+pt_try ctrl      $'bad\x01name'
+pt_try dotonly   '..'
+pt_try empty     ''
+
+# Duplicate backup names and duplicate paths are refused too.
+dup="$(mig_copy dup v1-b91ae51)"; ddir="$(ls -d "$dup"/var/lib/kyocera-gdi-mfp/backup-*)"
+printf '/usr/lib/cups/filter/rastertokpsl\tetc__sane.d__kyocera.conf\n' >>"$ddir/restore.list"
+if ( STAGE_ROOT="$dup" source "$repo/install.sh"; migrate_manifest ) 2>/dev/null; then
+    fail "duplicate backup name accepted"
+fi
+dupp="$(mig_copy dupp v1-b91ae51)"; dpdir="$(ls -d "$dupp"/var/lib/kyocera-gdi-mfp/backup-*)"
+printf '/etc/sane.d/kyocera.conf\tcopy2\n' >>"$dpdir/restore.list"; printf 'x\n' >"$dpdir/copy2"
+if ( STAGE_ROOT="$dupp" source "$repo/install.sh"; migrate_manifest ) 2>/dev/null; then
+    fail "duplicate path in restore list accepted"
+fi
+
+# v2: a replaced record whose backup name is not b<NNNN> is refused.
+v2t="$(mig_copy v2-trav v2-fd4a123)"; printf 'x\n' >"$v2t/var/lib/kyocera-gdi-mfp/victim"
+sed -i 's#^replaced\t/etc/sane.d/kyocera.conf\tb0001#replaced\t/etc/sane.d/kyocera.conf\t../victim#' \
+    "$v2t/var/lib/kyocera-gdi-mfp/manifest"
+if ( STAGE_ROOT="$v2t" source "$repo/install.sh"; migrate_manifest ) 2>/dev/null; then
+    fail "v2 hostile backup name accepted"
+fi
+[ -f "$v2t/var/lib/kyocera-gdi-mfp/victim" ] || fail "v2 traversal moved a file"
+
+# An interrupted migration (a backup cannot be copied) changes nothing: the
+# old manifest stays, the original backups keep their names, and the
+# migration copy is kept.  Needs a non-root user to make a file unreadable.
+if [ "$(id -u)" = 0 ]; then
+    echo "skipped: interrupted-migration test needs a non-root user"
+else
+    ip="$(mig_copy interrupt v1-b91ae51)"; idir="$(ls -d "$ip"/var/lib/kyocera-gdi-mfp/backup-*)"
+    ist="$ip/var/lib/kyocera-gdi-mfp"
+    mf_before="$(sha256sum "$ist/manifest" | cut -d' ' -f1)"
+    chmod 000 "$idir/etc__sane.d__kyocera.conf"
+    if ( STAGE_ROOT="$ip" source "$repo/install.sh"; migrate_manifest ) 2>"$tmp/out.log"; then
+        fail "migration succeeded with an unreadable backup"
+    fi
+    chmod 644 "$idir/etc__sane.d__kyocera.conf"
+    [ "$(sha256sum "$ist/manifest" | cut -d' ' -f1)" = "$mf_before" ] || fail "interrupted migration changed the manifest"
+    [ -f "$idir/etc__sane.d__kyocera.conf" ] || fail "interrupted migration moved an original backup"
+    [ "$(ls -d "$ist"/backup-* | wc -l)" = 1 ] || fail "interrupted migration left a partial backup directory"
+    [ -n "$(find "$ist" -maxdepth 1 -name 'migration-*' -print -quit)" ] || fail "migration copy not kept"
+fi
 
 # --------------------------------------------------------------------------
 # Uninstall on a system that was never installed succeeds.
