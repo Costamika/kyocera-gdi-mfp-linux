@@ -500,21 +500,18 @@ legacy_remove() {
 
 # Remove a path the manifest says we created.  Anything that is no longer the
 # object we created is left alone and reported.
-remove_created() {
-    local target="$2" p="$ROOT$1"
-    if [ -n "$target" ]; then
-        if [ -L "$p" ] && [ "$(readlink "$p")" = "$target" ]; then
-            rm -f "$p"
-        elif [ -e "$p" ] || [ -L "$p" ]; then
-            echo "warning: left $p alone (changed since install)" >&2
-        fi
-    elif [ -f "$p" ] && [ ! -L "$p" ]; then
-        rm -f "$p"
-    elif [ -e "$p" ] || [ -L "$p" ]; then
-        echo "warning: left $p alone (changed since install)" >&2
-    fi
+# Copy a path that changed since install to the conflicts directory before
+# leaving it alone.  Returns the copy's location.
+preserve_conflict() {
+    local p="$1" dest
+    install -d -m 0700 "$STATE_DIR/conflicts"
+    dest="$STATE_DIR/conflicts/$(printf '%s' "$p" | sed 's#/#__#g')-$(date +%Y%m%d-%H%M%S-%N)"
+    cp -a "$p" "$dest"
+    printf '%s\n' "$dest"
 }
 
+# Restore a replaced path from its backup.  Only called when the installed
+# object is still exactly what we wrote, so nothing the user changed is lost.
 restore_replaced() {
     local bname="$2" p="$ROOT$1" bdir src
     bdir="$STATE_DIR/$(manifest_backup_name)"
@@ -522,10 +519,67 @@ restore_replaced() {
     if [ -d "$p" ] && [ ! -L "$p" ]; then
         die "refusing to overwrite directory $p while restoring"
     fi
-    { [ -e "$src" ] || [ -L "$src" ]; } || die "backup $src is missing; manifest kept"
     mkdir -p "$(dirname "$p")"
     rm -f "$p"
     cp -a "$src" "$p"
+}
+
+# Uninstall the manifest records.  A path whose object no longer matches what
+# was recorded is not touched: it is copied to the conflicts directory, its
+# record is kept, and the uninstall finishes with exit status 3.
+remove_installed_objects() {
+    local type a b c d cur exp keep="$1" copy
+    local -a dirs=()
+    CONFLICTS=0
+    : >"$keep"
+    while IFS=$'\t' read -r type a b c d; do
+        case "$type" in
+        file)
+            cur="$(object_id "$ROOT$a")"
+            if [ "$cur" = missing ] || [ "$cur" = "$b" ]; then
+                [ "$cur" = missing ] || rm -f "$ROOT$a"
+            else
+                copy="$(preserve_conflict "$ROOT$a")"
+                printf 'conflict: %s was changed after install; left in place (copy: %s)\n' "$a" "$copy" >&2
+                printf 'file\t%s\t%s\n' "$a" "$b" >>"$keep"
+                CONFLICTS=$((CONFLICTS + 1))
+            fi
+            ;;
+        link)
+            exp="->$b"
+            cur="$(object_id "$ROOT$a")"
+            if [ "$cur" = missing ] || [ "$cur" = "$exp" ]; then
+                [ "$cur" = missing ] || rm -f "$ROOT$a"
+            else
+                printf 'conflict: %s is no longer our symbolic link; left in place\n' "$a" >&2
+                printf 'link\t%s\t%s\n' "$a" "$b" >>"$keep"
+                CONFLICTS=$((CONFLICTS + 1))
+            fi
+            ;;
+        replaced)
+            cur="$(object_id "$ROOT$a")"
+            if [ "$cur" = missing ] || [ "$cur" = "$d" ]; then
+                [ "$cur" = missing ] || rm -f "$ROOT$a"
+                restore_replaced "$a" "$b"
+            else
+                copy="$(preserve_conflict "$ROOT$a")"
+                printf 'conflict: %s was changed after install; original not restored (copy: %s)\n' "$a" "$copy" >&2
+                printf 'replaced\t%s\t%s\t%s\t%s\n' "$a" "$b" "$c" "$d" >>"$keep"
+                CONFLICTS=$((CONFLICTS + 1))
+            fi
+            ;;
+        dir) dirs=("$a" "${dirs[@]}") ;;
+        dll)
+            if [ -f "$ROOT/etc/sane.d/dll.conf" ]; then
+                sed -i '/^kyocera$/d' "$ROOT/etc/sane.d/dll.conf"
+            fi
+            ;;
+        esac
+    done < <(tail -n +2 "$MANIFEST")
+
+    for a in "${dirs[@]}"; do
+        rmdir "$ROOT$a" 2>/dev/null || echo "note: kept non-empty directory $ROOT$a" >&2
+    done
 }
 
 do_uninstall() {
@@ -542,7 +596,7 @@ do_uninstall() {
 
     manifest_validate || die "manifest is damaged; nothing was removed"
 
-    local type a b bdir
+    local type a b c d
     while IFS=$'\t' read -r type a b c d; do
         case "$type" in
         file | link | replaced | dir)
@@ -555,38 +609,30 @@ do_uninstall() {
     uninstall_queues
 
     log "removing installed files"
-    while IFS=$'\t' read -r type a b c d; do
-        case "$type" in
-        file) remove_created "$a" "" ;;
-        link) remove_created "$a" "$b" ;;
-        dll)
-            if [ -f "$ROOT/etc/sane.d/dll.conf" ]; then
-                sed -i '/^kyocera$/d' "$ROOT/etc/sane.d/dll.conf"
-            fi
-            ;;
-        esac
-    done < <(tail -n +2 "$MANIFEST")
+    local keep="$TMP/keep.manifest"
+    remove_installed_objects "$keep"
 
-    while IFS=$'\t' read -r type a b c d; do
-        if [ "$type" = replaced ]; then
-            log "restoring $a"
-            restore_replaced "$a" "$b"
-        fi
-    done < <(tail -n +2 "$MANIFEST")
+    if [ "$CONFLICTS" -gt 0 ]; then
+        local bline
+        bline="$(awk -F'\t' '$1 == "backup"' "$MANIFEST")"
+        {
+            printf '%s\n' "$MANIFEST_HEADER"
+            [ -n "$bline" ] && printf '%s\n' "$bline"
+            cat "$keep"
+        } >"$MANIFEST.tmp" && mv "$MANIFEST.tmp" "$MANIFEST"
+        echo "error: $CONFLICTS path(s) changed since install; the rest was removed." >&2
+        echo "       Review the copies in $STATE_DIR/conflicts, fix or delete the paths," >&2
+        echo "       then run --uninstall again." >&2
+        return 3
+    fi
 
+    local bdir
     bdir="$STATE_DIR/$(manifest_backup_name)"
     if [ -n "$(manifest_backup_name)" ] && [ -d "$bdir" ] && [ ! -L "$bdir" ]; then
         rm -rf "$bdir"
     fi
-    local -a dirs=()
-    while IFS=$'\t' read -r type a b c d; do
-        [ "$type" = dir ] && dirs=("$a" "${dirs[@]}")
-    done < <(tail -n +2 "$MANIFEST")
-    for a in "${dirs[@]}"; do
-        rmdir "$ROOT$a" 2>/dev/null || echo "note: kept non-empty directory $ROOT$a" >&2
-    done
-
     rm -f "$MANIFEST"
+    rmdir "$STATE_DIR/conflicts" 2>/dev/null || true
     rmdir "$STATE_DIR" 2>/dev/null || true
 
     if [ -z "$ROOT" ]; then
@@ -630,8 +676,9 @@ main() {
     trap cleanup EXIT
 
     if [ "$UNINSTALL" = 1 ]; then
-        do_uninstall
-        exit 0
+        rc=0
+        do_uninstall || rc=$?
+        exit "$rc"
     fi
 
     # --------------------------------------------------------------------------

@@ -137,6 +137,51 @@ rep_line="$(grep $'^replaced\t/etc/sane.d/kyocera.conf\t' "$mf")" || fail "repla
 run_uninstall "$idt" || fail "uninstall after identity test failed"
 
 # --------------------------------------------------------------------------
+# Changes made after install: a changed file is never silently overwritten
+# or deleted.  It is copied to the conflicts directory, its record is kept,
+# and uninstall exits with status 3; a second run after the user resolves
+# the conflict finishes the job.
+# --------------------------------------------------------------------------
+cf="$tmp/conflict-ppd"; mkdir -p "$cf/etc/sane.d"; printf 'ORIG\n' >"$cf/etc/sane.d/kyocera.conf"
+run_install "$cf" || fail "install for conflict test failed"
+ppd="$cf/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd"
+printf 'edited by user\n' >"$ppd"
+rc=0; run_uninstall "$cf" || rc=$?
+[ "$rc" = 3 ] || fail "changed file: expected exit status 3, got $rc"
+[ "$(cat "$ppd")" = "edited by user" ] || fail "changed file was removed or overwritten"
+grep -q 'changed after install' "$tmp/out.log" || fail "no conflict diagnostic"
+[ -n "$(ls "$cf/var/lib/kyocera-gdi-mfp/conflicts" 2>/dev/null)" ] || fail "no copy of the changed file kept"
+grep -q $'^file\t/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd\t' "$cf/var/lib/kyocera-gdi-mfp/manifest" || fail "conflict record dropped"
+if [ -e "$cf/usr/lib/cups/filter/rastertokpsl" ] || [ -L "$cf/usr/lib/cups/filter/rastertokpsl" ]; then fail "unchanged installed files not removed"; fi
+rm -f "$ppd"
+run_uninstall "$cf" || fail "second uninstall after resolving conflict failed: $(cat "$tmp/out.log")"
+exists "$cf/var/lib/kyocera-gdi-mfp/manifest" && fail "manifest kept after successful uninstall"
+
+# A replaced file the user edited: the original is NOT put back over the edit.
+cr="$tmp/conflict-replaced"; mkdir -p "$cr/etc/sane.d"; printf 'ORIG\n' >"$cr/etc/sane.d/kyocera.conf"
+run_install "$cr" || fail "install for replaced-conflict test failed"
+printf 'my own edit\n' >"$cr/etc/sane.d/kyocera.conf"
+rc=0; run_uninstall "$cr" || rc=$?
+[ "$rc" = 3 ] || fail "edited replaced file: expected 3, got $rc"
+[ "$(cat "$cr/etc/sane.d/kyocera.conf")" = "my own edit" ] || fail "user edit overwritten by restore"
+[ -n "$(find "$cr/var/lib/kyocera-gdi-mfp" -name 'backup-*' -type d)" ] || fail "backup removed despite conflict"
+
+# A replaced file the user deleted: the original comes back, no conflict.
+cd_="$tmp/restore-after-delete"; mkdir -p "$cd_/etc/sane.d"; printf 'ORIG\n' >"$cd_/etc/sane.d/kyocera.conf"
+run_install "$cd_" || fail "install for delete test failed"
+rm -f "$cd_/etc/sane.d/kyocera.conf"
+run_uninstall "$cd_" || fail "uninstall after user deleted our file failed"
+[ "$(cat "$cd_/etc/sane.d/kyocera.conf")" = ORIG ] || fail "original not restored after user deleted our file"
+
+# An installed symlink the user replaced with a regular file is a conflict too.
+cl="$tmp/conflict-link"; mkdir -p "$cl/usr/lib/x86_64-linux-gnu/sane"
+run_install "$cl" || fail "install for link-conflict test failed"
+rm -f "$cl/usr/lib/x86_64-linux-gnu/libkmip.so.1"; printf 'user file\n' >"$cl/usr/lib/x86_64-linux-gnu/libkmip.so.1"
+rc=0; run_uninstall "$cl" || rc=$?
+[ "$rc" = 3 ] || fail "replaced symlink: expected 3, got $rc"
+[ "$(cat "$cl/usr/lib/x86_64-linux-gnu/libkmip.so.1")" = "user file" ] || fail "user file replaced in place of link"
+
+# --------------------------------------------------------------------------
 # Full uninstall: removes what was added and restores what was replaced.
 # --------------------------------------------------------------------------
 run_uninstall "$stage" || fail "staged uninstall failed: $(cat "$tmp/out.log")"
@@ -419,7 +464,7 @@ expect_refusal "missing header" "$st"
 
 # 9. a valid manifest still uninstalls normally
 st="$tmp/m-valid"; mkdir -p "$st/usr/lib/cups/filter"; printf 'x\n' >"$st/usr/lib/cups/filter/rastertokpsl"
-mk_manifest "$st" $'file\t/usr/lib/cups/filter/rastertokpsl\t?'
+mk_manifest "$st" "$(printf 'file\t/usr/lib/cups/filter/rastertokpsl\t%s' "$(printf 'x\n' | sha256sum | cut -d' ' -f1)")"
 run_uninstall "$st" || fail "valid manifest rejected: $(cat "$tmp/out.log")"
 exists "$st/usr/lib/cups/filter/rastertokpsl" && fail "valid manifest: our file not removed"
 
