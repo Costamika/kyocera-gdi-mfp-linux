@@ -1,0 +1,13 @@
+kyocera-gdi-mfp (0.1.0-1) unstable; urgency=medium
+
+  * Initial release.
+  * Installer detects the Kyocera USB MFP, downloads the official Kyocera
+    print driver 1.1203 and SANE 1.1.0228 (their licence forbids
+    redistribution), installs the PPD family and vendor rastertokpsl behind
+    a wrapper that makes non-ASCII job titles safe, configures the SANE
+    backend in the multiarch module directory, adds udev access to the
+    scanner interface and creates a CUPS queue named after the model.
+  * The Kyocera binaries, PPDs and libraries are not shipped in this
+    package; see NOTICE.
+
+ -- Costa <costa@localhost>  Wed, 02 Dec 2026 15:45:00 +0300

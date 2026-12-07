@@ -1,0 +1,20 @@
+Package: kyocera-gdi-mfp
+Section: admin
+Priority: optional
+Maintainer: Costa <costa@localhost>
+Homepage: https://github.com/Costamika/kyocera-gdi-mfp-linux
+Description: print and scan support for Kyocera FS-10x0/11x0 GDI MFPs
+ Installer for the Kyocera ECOSYS FS-1020MFP, FS-1025MFP, FS-1040, FS-1060DN,
+ FS-1120MFP, FS-1125MFP, FS-1220MFP, FS-1320MFP and FS-1325MFP on Linux.
+ .
+ At install time the package downloads the official Kyocera archives from
+ Kyocera's support portal (their licence forbids redistribution), verifies
+ their SHA-256, installs the PPD set and the vendor rastertokpsl filter
+ behind a wrapper that makes non-ASCII (Cyrillic) job titles safe, sets up
+ the SANE backend and libkmip in the multiarch directory, adds a udev rule
+ so the logged-in user can reach the scanner interface, and creates a CUPS
+ queue named after the detected model.
+ .
+ The vendor filter and SANE backend are closed source and remain under
+ Kyocera's own licence; this package only distributes the installer and
+ glue scripts.
