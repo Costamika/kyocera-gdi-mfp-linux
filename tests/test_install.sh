@@ -394,6 +394,16 @@ run_uninstall "$sy2" || fail "uninstall after symlink destination failed"
 [ "$(readlink "$sy2/etc/sane.d/kyocera.conf")" = "$ext/victim.conf" ] || fail "destination symlink not restored"
 [ "$(cat "$ext/victim.conf")" = "external original" ] || fail "outside file changed on uninstall"
 
+# (c) the final scanner directory is itself a link to an outside directory
+sc="$tmp/symlink-scanner"; ext2="$tmp/external-scanner"; mkdir -p "$sc/usr/local/kyocera" "$ext2"
+chmod 0755 "$ext2"
+ln -s "$ext2" "$sc/usr/local/kyocera/scanner"
+if run_install "$sc"; then fail "install accepted a scanner directory that is a symlink"; fi
+grep -q 'is a symbolic link' "$tmp/out.log" || fail "no symlink diagnostic for scanner directory"
+[ -z "$(find "$ext2" -mindepth 1 -print -quit)" ] || fail "files written into the outside scanner directory"
+[ "$(stat -c %a "$ext2")" = 755 ] || fail "outside scanner directory mode changed"
+[ "$(readlink "$sc/usr/local/kyocera/scanner")" = "$ext2" ] || fail "scanner link replaced"
+
 # --------------------------------------------------------------------------
 # Manifest safety: a damaged or hostile manifest must stop uninstall before
 # anything is removed, and no entry may reach outside the staging tree.

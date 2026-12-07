@@ -415,6 +415,9 @@ ensure_dir() {
     local mode="$1" p="$2" d m i=0 n
     local -a missing=()
     ensure_writable_path "$p"
+    if [ -L "$p" ]; then
+        die "refusing to use $p: it is a symbolic link"
+    fi
     managed_dir_path "$(rel "$p")" || die "refusing to create unmanaged directory $p"
     d="$p"
     while [ -n "$d" ] && [ "$d" != "$ROOT" ] && [ "$d" != "/" ] && [ ! -e "$d" ] && [ ! -L "$d" ]; do
