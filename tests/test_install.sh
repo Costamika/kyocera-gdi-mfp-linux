@@ -249,9 +249,9 @@ run_uninstall "$fresh" || fail "second uninstall failed"
     fail "user PPD not restored after reinstall cycle"
 
 # --------------------------------------------------------------------------
-# Legacy tree (earlier release): identical files and earlier wrapper are
-# replaced without backups, so uninstall leaves nothing and restores nothing
-# stale.  Scanner scratch files must not change this behaviour.
+# Legacy tree (earlier release): identical files are not ours to remove and
+# are left alone; the earlier wrapper is ours and is removed.  Scanner scratch
+# files must not change this behaviour.
 # --------------------------------------------------------------------------
 legacy="$tmp/legacy"
 arch=x86_64-linux-gnu
@@ -273,9 +273,47 @@ run_install "$legacy" || fail "install over legacy tree failed: $(cat "$tmp/out.
     fail "legacy files were backed up"
 run_uninstall "$legacy" || fail "uninstall after legacy install failed"
 exists "$legacy/usr/lib/cups/filter/rastertokpsl" && fail "legacy wrapper restored"
-exists "$legacy/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd" && fail "legacy PPD restored"
-exists "$legacy/usr/lib/$arch/libkmip.so.1" && fail "dangling libkmip link restored"
+exists "$legacy/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd" || fail "identical pre-existing PPD removed"
+exists "$legacy/usr/lib/$arch/libkmip.so.1" || fail "identical pre-existing link removed"
 [ "$(cat "$legacy/usr/local/kyocera/scanner/page.bin")" = "user-scan" ] || fail "scan file touched"
+
+# --------------------------------------------------------------------------
+# Ownership of pre-existing paths (README "Safe removal").
+# --------------------------------------------------------------------------
+own="$tmp/own"; mkdir -p "$own/usr/share/cups/model/Kyocera" "$own/usr/lib/cups/filter" "$own/etc/sane.d"
+ppd="$own/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd"
+cp "$pdir/Kyocera_FS-1120MFPGDI.ppd" "$ppd"
+chmod 0640 "$ppd"
+ppd_inode="$(stat -c %i "$ppd")"
+printf 'user filter\n' >"$own/usr/lib/cups/filter/rastertokpsl_amd64"
+chmod 0600 "$own/usr/lib/cups/filter/rastertokpsl_amd64"
+printf 'user dll\n' >"$own/etc/sane.d/dll.conf"
+run_install "$own" || fail "install over mixed pre-existing files failed: $(cat "$tmp/out.log")"
+[ "$(stat -c %i "$ppd")" = "$ppd_inode" ] || fail "identical file was rewritten"
+run_uninstall "$own" || fail "uninstall of mixed install failed"
+[ -f "$ppd" ] || fail "identical pre-existing PPD removed"
+[ "$(stat -c %a "$ppd")" = 640 ] || fail "identical PPD mode changed"
+[ "$(cat "$own/usr/lib/cups/filter/rastertokpsl_amd64")" = "user filter" ] || fail "different filter not restored"
+[ "$(stat -c %a "$own/usr/lib/cups/filter/rastertokpsl_amd64")" = 600 ] || fail "restored filter lost its mode"
+exists "$own/usr/lib/cups/filter/rastertokpsl" && fail "installer-created wrapper left behind"
+
+# Symlink with a different target is restored; symlink with the same target stays.
+sl="$tmp/own-links"; mkdir -p "$sl/usr/lib/x86_64-linux-gnu/sane" "$sl/opt/mine" "$sl/etc/sane.d"
+printf 'mine\n' >"$sl/opt/mine/libkmip-user.so"
+ln -s /opt/mine/libkmip-user.so "$sl/usr/lib/x86_64-linux-gnu/libkmip.so.1"
+run_install "$sl" || fail "install over foreign symlink failed"
+run_uninstall "$sl" || fail "uninstall over foreign symlink failed"
+[ "$(readlink "$sl/usr/lib/x86_64-linux-gnu/libkmip.so.1")" = /opt/mine/libkmip-user.so ] ||
+    fail "foreign symlink not restored"
+
+# Interrupted install: a stale manifest entry from a crashed run is handled by
+# the next run without duplicating records.
+rr="$tmp/own-rerun"; mkdir -p "$rr/etc/sane.d"; printf 'ORIG\n' >"$rr/etc/sane.d/kyocera.conf"
+run_install "$rr" || fail "first install failed"
+run_install "$rr" || fail "second install failed"
+[ "$(grep -c $'\t/etc/sane.d/kyocera.conf\t' "$rr/var/lib/kyocera-gdi-mfp/manifest")" = 1 ] || fail "duplicate record after re-run"
+run_uninstall "$rr" || fail "uninstall after re-run failed"
+[ "$(cat "$rr/etc/sane.d/kyocera.conf")" = ORIG ] || fail "original lost after re-run"
 
 # --------------------------------------------------------------------------
 # Manifest safety: a damaged or hostile manifest must stop uninstall before

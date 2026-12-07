@@ -181,22 +181,32 @@ save_replaced() {
 }
 
 
+# Three cases for a destination path (see README "Safe removal"):
+#   new        absent before install            -> recorded as file, removed on uninstall
+#   replaced   existed, different content       -> backed up, restored on uninstall
+#   unchanged  existing identical file/link      -> left as it is and not recorded
+# A previous release of our own wrapper counts as "new": it is ours to remove.
 install_file() {
     local src="$1" dest="$2" mode="$3" r sum
     r="$(rel "$dest")"
-    if ! manifest_has_path "$r"; then
-        if [ -f "$dest" ] && [ ! -L "$dest" ]; then
-            sum="$(sha256sum "$dest" | cut -d' ' -f1)"
-            if cmp -s "$dest" "$src" || [[ " $KNOWN_PREVIOUS_WRAPPER_SHA256 " == *" $sum "* ]]; then
-                manifest_add file "$r"
-            else
-                save_replaced "$dest"
-            fi
-        elif [ -e "$dest" ] || [ -L "$dest" ]; then
-            save_replaced "$dest"
-        else
-            manifest_add file "$r"
+    if manifest_has_path "$r"; then
+        install -m "$mode" "$src" "$dest"
+        return 0
+    fi
+    if [ -f "$dest" ] && [ ! -L "$dest" ]; then
+        if cmp -s "$dest" "$src"; then
+            return 0
         fi
+        sum="$(sha256sum "$dest" | cut -d' ' -f1)"
+        if [[ " $KNOWN_PREVIOUS_WRAPPER_SHA256 " == *" $sum "* ]]; then
+            manifest_add file "$r"
+        else
+            save_replaced "$dest"
+        fi
+    elif [ -e "$dest" ] || [ -L "$dest" ]; then
+        save_replaced "$dest"
+    else
+        manifest_add file "$r"
     fi
     install -m "$mode" "$src" "$dest"
 }
@@ -204,14 +214,17 @@ install_file() {
 install_link() {
     local target="$1" link="$2" r
     r="$(rel "$link")"
-    if ! manifest_has_path "$r"; then
-        if [ -L "$link" ] && [ "$(readlink "$link")" = "$target" ]; then
-            manifest_add link "$r" "$target"
-        elif [ -e "$link" ] || [ -L "$link" ]; then
-            save_replaced "$link"
-        else
-            manifest_add link "$r" "$target"
-        fi
+    if manifest_has_path "$r"; then
+        ln -sfn "$target" "$link"
+        return 0
+    fi
+    if [ -L "$link" ] && [ "$(readlink "$link")" = "$target" ]; then
+        return 0
+    fi
+    if [ -e "$link" ] || [ -L "$link" ]; then
+        save_replaced "$link"
+    else
+        manifest_add link "$r" "$target"
     fi
     ln -sfn "$target" "$link"
 }
