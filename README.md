@@ -66,8 +66,12 @@ Requirements: `cups`, `cups-client`, `curl`, `unzip`, `ghostscript`
 
 The installer records every file it creates in
 `/usr/local/kyocera/manifest`. `--uninstall` removes only those files, restores
-config files it overwrote from a backup, and leaves the scanner scratch
-directory in place.
+config files it overwrote from a backup, and removes the scanner scratch
+directory when it is empty (non-empty scan leftovers are kept).
+
+Both archives are downloaded and checksum-verified before anything is written
+to the system, so a failed download does not leave a half-installed driver.
+Installing again over an existing installation keeps the original backups.
 
 ## Use
 

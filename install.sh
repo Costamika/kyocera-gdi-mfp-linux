@@ -2,10 +2,11 @@
 # Install Kyocera FS-10x0/11x0 GDI MFP print + scan support on Linux.
 #
 # The printer family (FS-1020MFP, FS-1025MFP, FS-1040, FS-1060DN,
-# FS-1120MFP, FS-1125MFP) speaks Kyocera's proprietary KPSL and needs the
-# vendor's rastertokpsl filter.  Kyocera no longer ships per-model Linux
-# packages, so this script downloads the original archives from Kyocera's
-# support portal and installs them locally.
+# FS-1120MFP, FS-1125MFP, FS-1220MFP, FS-1320MFP, FS-1325MFP) speaks
+# Kyocera's proprietary KPSL and needs the vendor's rastertokpsl filter.
+# Kyocera no longer ships per-model Linux packages, so this script downloads
+# the original archives from Kyocera's support portal and installs them
+# locally.
 #
 # The vendor filter is closed source and its licence forbids redistribution,
 # which is why it is downloaded rather than bundled in this repository.
@@ -31,13 +32,9 @@ STATE_DIR="$ROOT/usr/local/kyocera"
 SCANNER_DIR="$STATE_DIR/scanner"
 MANIFEST="$STATE_DIR/manifest"
 LAST_BACKUP="$STATE_DIR/last-backup"
-# An install made before the manifest existed has a scanner dir but no
-# manifest.  Its files are ours, so they must not be "restored" on uninstall.
+QUEUE=""
+PPD_NAME=""
 LEGACY_INSTALL=0
-if [ ! -f "$MANIFEST" ] && [ -d "$SCANNER_DIR" ]; then
-    LEGACY_INSTALL=1
-fi
-QUEUE=""   # derived from the detected model
 
 PRINT_ONLY=0
 ASSUME_YES=0
@@ -65,15 +62,218 @@ fi
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 TMP="$(mktemp -d)"
-BACKUP="$ROOT/root/kyocera-backup-$(date +%Y%m%d-%H%M%S)"
+BACKUP="$ROOT/root/kyocera-backup-$(date +%Y%m%d-%H%M%S-%N)"
 cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT
 
 log() { printf '\n== %s\n' "$*"; }
 die() { echo "error: $*" >&2; exit 1; }
 
+# Paths in the manifest and backup index are relative to $ROOT, so a staged
+# tree keeps working after it is moved.
+rel() { printf '%s\n' "${1#"$ROOT"}"; }
+
 # --------------------------------------------------------------------------
-# Architecture guards.  Both vendor payloads are 32/64-bit x86 only.
+# Manifest and backups
+# --------------------------------------------------------------------------
+add_manifest_line() { printf '%s\n' "$1" >>"$MANIFEST"; }
+
+recorded() {
+    [ -f "$MANIFEST" ] && grep -qxF -- "$(rel "$1")" "$MANIFEST"
+}
+
+record() {
+    recorded "$1" || add_manifest_line "$(rel "$1")"
+}
+
+# Save the pre-install state of a path before the first write to it.  Paths
+# already in the manifest belong to a previous run and are never re-saved, and
+# a path already in the backup index keeps its original copy.
+backup_file() {
+    local p="$1" r name
+    [ "$LEGACY_INSTALL" = 1 ] && return 0
+    recorded "$p" && return 0
+    { [ -e "$p" ] || [ -L "$p" ]; } || return 0
+    r="$(rel "$p")"
+    if [ -f "$BACKUP/restore.list" ] &&
+        awk -F'\t' -v r="$r" '$1 == r { found = 1 } END { exit !found }' "$BACKUP/restore.list"; then
+        return 0
+    fi
+    mkdir -p "$BACKUP"
+    name="$(printf '%s' "$r" | sed 's#^/##; s#/#__#g')"
+    cp -a "$p" "$BACKUP/$name"
+    printf '%s\t%s\n' "$r" "$name" >>"$BACKUP/restore.list"
+}
+
+install_file() {
+    local src="$1" dest="$2" mode="$3"
+    backup_file "$dest"
+    install -m "$mode" "$src" "$dest"
+    record "$dest"
+}
+
+install_link() {
+    local target="$1" link="$2"
+    backup_file "$link"
+    ln -sfn "$target" "$link"
+    record "$link"
+}
+
+restore_backups() {
+    local bdir r name src
+    [ -f "$LAST_BACKUP" ] || return 0
+    bdir="$ROOT$(cat "$LAST_BACKUP")"
+    [ -f "$bdir/restore.list" ] || return 0
+    log "restoring files saved before the install from $bdir"
+    while IFS=$'\t' read -r r name; do
+        [ -n "$r" ] || continue
+        src="$bdir/$name"
+        { [ -e "$src" ] || [ -L "$src" ]; } || continue
+        mkdir -p "$(dirname "$ROOT$r")"
+        cp -a "$src" "$ROOT$r"
+    done <"$bdir/restore.list"
+}
+
+# --------------------------------------------------------------------------
+# Device and queue
+# --------------------------------------------------------------------------
+detect_device() {
+    local lines count
+    lines="$(lpinfo -v 2>/dev/null | sed 's/^direct //' | grep 'usb://Kyocera/' || true)"
+    if [ -z "$lines" ]; then
+        echo "Kyocera USB printer not found. Connect the MFP, power it on and retry." >&2
+        echo "Detected devices:" >&2
+        lpinfo -v 2>/dev/null | sed 's/^/  /' >&2 || true
+        exit 1
+    fi
+    count="$(printf '%s\n' "$lines" | wc -l)"
+    if [ "$count" -gt 1 ]; then
+        echo "more than one Kyocera USB device found; unplug all but one:" >&2
+        printf '%s\n' "$lines" | sed 's/^/  /' >&2
+        exit 1
+    fi
+    DEVICE_URI="$lines"
+    DEVICE_MODEL="$(printf '%s\n' "$DEVICE_URI" | sed -n 's#^usb://[^/]*/\([^?]*\).*#\1#p')"
+    QUEUE="Kyocera_${DEVICE_MODEL//[^A-Za-z0-9_.-]/_}"
+    log "device: $DEVICE_URI"
+    log "queue:  $QUEUE"
+}
+
+select_ppd() {
+    case "$DEVICE_MODEL" in
+    *FS-1020MFP*) PPD_NAME=Kyocera_FS-1020MFPGDI.ppd ;;
+    *FS-1025MFP*) PPD_NAME=Kyocera_FS-1025MFPGDI.ppd ;;
+    *FS-1040*) PPD_NAME=Kyocera_FS-1040GDI.ppd ;;
+    *FS-1060DN*) PPD_NAME=Kyocera_FS-1060DNGDI.ppd ;;
+    *FS-1120MFP*) PPD_NAME=Kyocera_FS-1120MFPGDI.ppd ;;
+    *FS-1125MFP*) PPD_NAME=Kyocera_FS-1125MFPGDI.ppd ;;
+    *FS-1220MFP* | *FS-1320MFP* | *FS-1325MFP*)
+        PPD_NAME=Kyocera_FS-1120MFPGDI.ppd
+        echo "warning: no dedicated PPD for $DEVICE_MODEL, using the FS-1120MFP PPD" >&2
+        ;;
+    *) die "unsupported model: $DEVICE_MODEL" ;;
+    esac
+    log "ppd:    $PPD_NAME"
+}
+
+# Lists Kyocera queues known to CUPS plus the queue derived from the device.
+known_queues() {
+    lpstat -p 2>/dev/null | awk '/^printer Kyocera_/{print $2}' || true
+    if [ -n "$QUEUE" ]; then printf '%s\n' "$QUEUE"; fi
+}
+
+# --------------------------------------------------------------------------
+# Download helper: archives are fetched and checked before the system is
+# modified, so a failed check leaves nothing half-installed.
+# --------------------------------------------------------------------------
+fetch() {
+    local url="$1" out="$2" sha="$3" got
+    log "downloading $(basename "$out")"
+    curl -fL --retry 3 --connect-timeout 20 -o "$out" "$url"
+    got="$(sha256sum "$out" | cut -d' ' -f1)"
+    if [ "$got" != "$sha" ]; then
+        echo "checksum mismatch for $(basename "$out")" >&2
+        echo "  expected $sha" >&2
+        echo "  got      $got" >&2
+        echo "Kyocera may have replaced the file; verify it yourself before installing." >&2
+        echo "Set PRINT_ZIP_SHA256 / SCAN_ZIP_SHA256 to the trusted hash and retry." >&2
+        exit 1
+    fi
+}
+
+# --------------------------------------------------------------------------
+# Uninstall
+# --------------------------------------------------------------------------
+legacy_remove() {
+    echo "warning: no install manifest found; removing known file names" >&2
+    rm -f "$ROOT"/usr/lib/cups/filter/rastertokpsl{,_amd64}
+    rm -f "$ROOT"/usr/share/cups/model/Kyocera/Kyocera_FS-*GDI.ppd
+    rm -f "$ROOT"/etc/sane.d/kyocera.conf "$ROOT"/etc/sane.d/kyocera_gdi_a3.conf
+    rm -f "$ROOT"/usr/lib/*/sane/libsane-kyocera.so.1{,.0.24}
+    rm -f "$ROOT"/usr/lib/*/libkmip.so.1{,.0.705}
+    rm -f "$ROOT"/etc/udev/rules.d/60-kyocera-gdi-mfp.rules
+    rm -f "$ROOT"/etc/tmpfiles.d/kyocera-scanner.conf
+    if [ -f "$ROOT/etc/sane.d/dll.conf" ]; then
+        sed -i '/^kyocera$/d' "$ROOT/etc/sane.d/dll.conf"
+    fi
+}
+
+do_uninstall() {
+    if [ -z "$ROOT" ]; then
+        log "removing CUPS queues"
+        if ! lpstat -p >/dev/null 2>&1; then
+            echo "warning: cannot query CUPS (is it running?); queues may remain" >&2
+        fi
+        while IFS= read -r q; do
+            [ -n "$q" ] || continue
+            if lpstat -p "$q" >/dev/null 2>&1; then
+                lpadmin -x "$q" || true
+            fi
+        done < <(known_queues | sort -u)
+    fi
+
+    log "removing installed files"
+    if [ -f "$MANIFEST" ]; then
+        while IFS= read -r entry; do
+            case "$entry" in
+            "") ;;
+            "@dll.conf-line kyocera")
+                if [ -f "$ROOT/etc/sane.d/dll.conf" ]; then
+                    sed -i '/^kyocera$/d' "$ROOT/etc/sane.d/dll.conf"
+                fi
+                ;;
+            @*) ;;
+            *) rm -f "$ROOT$entry" ;;
+            esac
+        done <"$MANIFEST"
+        restore_backups
+    else
+        legacy_remove
+    fi
+
+    rm -f "$MANIFEST" "$LAST_BACKUP"
+    rmdir "$ROOT/usr/share/cups/model/Kyocera" 2>/dev/null || true
+    rmdir "$SCANNER_DIR" 2>/dev/null || true
+    rmdir "$STATE_DIR" 2>/dev/null || true
+
+    if [ -z "$ROOT" ]; then
+        ldconfig
+        udevadm control --reload-rules || true
+    fi
+    if [ -d "$SCANNER_DIR" ]; then
+        log "done (scanner scratch files in $SCANNER_DIR were left in place)"
+    else
+        log "done"
+    fi
+}
+
+if [ "$UNINSTALL" = 1 ]; then
+    do_uninstall
+    exit 0
+fi
+
+# --------------------------------------------------------------------------
+# Architecture guard.  Both vendor payloads are 32/64-bit x86 only.
 # --------------------------------------------------------------------------
 machine="$(uname -m)"
 case "$machine" in
@@ -93,139 +293,9 @@ x86_64)
 esac
 
 # --------------------------------------------------------------------------
-# Detect the device and build the CUPS URI
+# Preconditions and device
 # --------------------------------------------------------------------------
-detect_device() {
-    local usb_line
-    usb_line="$(lpinfo -v 2>/dev/null | grep -m1 'usb://Kyocera/' || true)"
-    if [ -z "$usb_line" ]; then
-        echo "Kyocera USB printer not found. Connect the MFP, power it on and retry." >&2
-        echo "Detected devices:" >&2
-        lpinfo -v 2>/dev/null | sed 's/^/  /' >&2 || true
-        exit 1
-    fi
-    DEVICE_URI="$(printf '%s\n' "$usb_line" | sed 's/^direct //')"
-    DEVICE_MODEL="$(printf '%s\n' "$DEVICE_URI" | sed -n 's#^usb://[^/]*/\([^?]*\).*#\1#p')"
-    QUEUE="Kyocera_${DEVICE_MODEL//[^A-Za-z0-9_.-]/_}"
-    log "device: $DEVICE_URI"
-    log "queue:  $QUEUE"
-}
-
-# Lists Kyocera queues known to CUPS plus the queue derived from the device.
-known_queues() {
-    lpstat -p 2>/dev/null | awk '/^printer Kyocera_/{print $2}' || true
-    if [ -n "$QUEUE" ]; then printf '%s\n' "$QUEUE"; fi
-}
-
-# --------------------------------------------------------------------------
-# Download helper
-# --------------------------------------------------------------------------
-fetch() {
-    local url="$1" out="$2" sha="$3" got
-    if [ -f "$out" ]; then
-        log "using already downloaded $(basename "$out")"
-    else
-        log "downloading $(basename "$out")"
-        curl -fL --retry 3 --connect-timeout 20 -o "$out" "$url"
-    fi
-    if [ -n "$sha" ]; then
-        got="$(sha256sum "$out" | cut -d' ' -f1)"
-        if [ "$got" != "$sha" ]; then
-            echo "checksum mismatch for $out" >&2
-            echo "  expected $sha" >&2
-            echo "  got      $got" >&2
-            echo "Kyocera may have replaced the file; verify it yourself before installing." >&2
-            echo "Set PRINT_ZIP_SHA256 / SCAN_ZIP_SHA256 to the trusted hash and retry." >&2
-            exit 1
-        fi
-    fi
-}
-
-# --------------------------------------------------------------------------
-# Manifest helpers: only remove files this script installed.
-# --------------------------------------------------------------------------
-record() { grep -qxF "$1" "$MANIFEST" 2>/dev/null || printf '%s\n' "$1" >>"$MANIFEST"; }
-
-recorded() { [ -f "$MANIFEST" ] && grep -qxF "$1" "$MANIFEST"; }
-
-# Save the current state of a file we are about to create or overwrite, unless
-# it is already owned by a previous run of this installer.
-backup_file() {
-    local p="$1" b
-    [ "$LEGACY_INSTALL" = 1 ] && return 0
-    recorded "$p" && return 0
-    if [ -e "$p" ] || [ -L "$p" ]; then
-        b="$BACKUP/$(printf '%s' "$p" | sed 's#^/##; s#/#__#g')"
-        mkdir -p "$BACKUP"
-        cp -a "$p" "$b" 2>/dev/null || cp -a --dereference "$p" "$b"
-        printf '%s\t%s\n' "$p" "$b" >>"$BACKUP/restore.list"
-    fi
-}
-
-# --------------------------------------------------------------------------
-# Uninstall
-# --------------------------------------------------------------------------
-if [ "$UNINSTALL" = 1 ]; then
-    log "removing CUPS queue"
-    if ! lpstat -p >/dev/null 2>&1; then
-        echo "warning: cannot query CUPS (is it running?); queues may remain" >&2
-    fi
-    while IFS= read -r q; do
-        [ -n "$q" ] || continue
-        if lpstat -p "$q" >/dev/null 2>&1; then
-            lpadmin -x "$q" || true
-        fi
-    done < <(known_queues | sort -u)
-
-    log "removing installed files"
-    if [ -f "$MANIFEST" ]; then
-        while IFS= read -r p; do
-            [ -n "$p" ] || continue
-            rm -f "$p"
-            rmdir "$(dirname "$p")" 2>/dev/null || true
-        done <"$MANIFEST"
-        if [ -f "$ROOT/etc/sane.d/dll.conf" ]; then
-            sed -i '/^kyocera$/d' "$ROOT/etc/sane.d/dll.conf"
-        fi
-    else
-        echo "warning: no install manifest found; falling back to name-based removal" >&2
-        rm -f "$ROOT"/usr/lib/cups/filter/rastertokpsl{,_amd64}
-        rm -f "$ROOT"/usr/share/cups/model/Kyocera/Kyocera_FS-*GDI.ppd
-        rmdir "$ROOT/usr/share/cups/model/Kyocera" 2>/dev/null || true
-        rm -f "$ROOT"/etc/sane.d/kyocera.conf "$ROOT"/etc/sane.d/kyocera_gdi_a3.conf
-        rm -f "$ROOT"/usr/lib/*/sane/libsane-kyocera.so.1{,.0.24}
-        rm -f "$ROOT"/usr/lib/*/libkmip.so.1{,.0.705}
-        rm -f "$ROOT"/etc/udev/rules.d/60-kyocera-gdi-mfp.rules
-        rm -f "$ROOT"/etc/tmpfiles.d/kyocera-scanner.conf
-        if [ -f "$ROOT/etc/sane.d/dll.conf" ]; then
-            sed -i '/^kyocera$/d' "$ROOT/etc/sane.d/dll.conf"
-        fi
-    fi
-
-    if [ -f "$LAST_BACKUP" ]; then
-        bdir="$(cat "$LAST_BACKUP")"
-        if [ -n "$bdir" ] && [ -f "$bdir/restore.list" ]; then
-            log "restoring pre-install files from $bdir"
-            while IFS=$'\t' read -r dest src; do
-                [ -n "$dest" ] && [ -n "$src" ] && [ -e "$src" ] || continue
-                mkdir -p "$(dirname "$dest")"
-                cp -a "$src" "$dest"
-            done <"$bdir/restore.list"
-        fi
-    fi
-
-    rm -f "$MANIFEST" "$LAST_BACKUP"
-    rmdir "$STATE_DIR" 2>/dev/null || true
-    [ -z "$ROOT" ] && ldconfig
-    [ -z "$ROOT" ] && { udevadm control --reload-rules || true; }
-    log "done (scanner scratch files in $SCANNER_DIR were left in place)"
-    exit 0
-fi
-
-# --------------------------------------------------------------------------
-# Preconditions
-# --------------------------------------------------------------------------
-for bin in curl unzip dpkg-deb tar; do
+for bin in curl unzip dpkg-deb tar sha256sum; do
     command -v "$bin" >/dev/null 2>&1 || {
         echo "missing required command: $bin" >&2
         echo "install with: apt install cups cups-client unzip curl" >&2
@@ -246,6 +316,7 @@ else
     DEVICE_MODEL="$(printf '%s\n' "$DEVICE_URI" | sed -n 's#^usb://[^/]*/\([^?]*\).*#\1#p')"
     QUEUE="Kyocera_${DEVICE_MODEL//[^A-Za-z0-9_.-]/_}"
 fi
+select_ppd
 
 if [ "$ASSUME_YES" = 0 ] && [ -z "$ROOT" ] && [ -t 0 ]; then
     printf 'Install Kyocera driver for %s? [Y/n] ' "$DEVICE_MODEL"
@@ -256,96 +327,86 @@ if [ "$ASSUME_YES" = 0 ] && [ -z "$ROOT" ] && [ -t 0 ]; then
     esac
 fi
 
-install -d -m 0755 "$STATE_DIR"
-if [ "$LEGACY_INSTALL" = 1 ]; then
-    echo "note: earlier install without manifest detected; it will be replaced, not backed up" >&2
-else
-    printf '%s\n' "$BACKUP" >"$LAST_BACKUP"
-fi
-
 # --------------------------------------------------------------------------
-# Print driver
+# Stage 1: download and verify everything; nothing in the system is touched.
 # --------------------------------------------------------------------------
 log "print driver"
 fetch "$PRINT_ZIP_URL" "$TMP/print.zip" "$PRINT_ZIP_SHA256"
 unzip -q -o "$TMP/print.zip" -d "$TMP/print"
-
 mkdir -p "$TMP/print-extract"
 tar -xzf "$TMP/print/Linux/$PRINT_BITS/Global/English.tar.gz" -C "$TMP/print-extract"
 
 FILTER_SRC="$(find "$TMP/print-extract" -name rastertokpsl -type f -print -quit)"
-[ -n "$FILTER_SRC" ] || {
-    echo "unexpected archive layout: rastertokpsl not found" >&2
-    exit 1
-}
+[ -n "$FILTER_SRC" ] || die "unexpected archive layout: rastertokpsl not found"
+PPD_SRC="$(find "$TMP/print-extract" -name "$PPD_NAME" -type f -print -quit)"
+[ -n "$PPD_SRC" ] || die "unexpected archive layout: $PPD_NAME not found"
+PPD_ALL="$(find "$TMP/print-extract" -name 'Kyocera_FS-*GDI.ppd' -type f)"
 
-install -d -m 0755 "$ROOT/usr/share/cups/model/Kyocera"
-while IFS= read -r ppd; do
-    backup_file "$ROOT/usr/share/cups/model/Kyocera/$(basename "$ppd")"
-    install -m 0644 "$ppd" "$ROOT/usr/share/cups/model/Kyocera/"
-    record "$ROOT/usr/share/cups/model/Kyocera/$(basename "$ppd")"
-done < <(find "$TMP/print-extract" -name 'Kyocera_FS-*GDI.ppd' -type f)
-
-install -d -m 0755 "$ROOT/usr/lib/cups/filter"
-backup_file "$ROOT/usr/lib/cups/filter/rastertokpsl_amd64"
-install -m 0755 "$FILTER_SRC" "$ROOT/usr/lib/cups/filter/rastertokpsl_amd64"
-record "$ROOT/usr/lib/cups/filter/rastertokpsl_amd64"
-backup_file "$ROOT/usr/lib/cups/filter/rastertokpsl"
-install -m 0755 "$SCRIPT_DIR/files/rastertokpsl" "$ROOT/usr/lib/cups/filter/rastertokpsl"
-record "$ROOT/usr/lib/cups/filter/rastertokpsl"
-
-# --------------------------------------------------------------------------
-# Scanner driver (optional)
-# --------------------------------------------------------------------------
 if [ "$PRINT_ONLY" = 0 ]; then
     log "scanner driver (SANE)"
     fetch "$SCAN_ZIP_URL" "$TMP/scan.zip" "$SCAN_ZIP_SHA256"
     unzip -q -o "$TMP/scan.zip" -d "$TMP/scan"
-
     DEB="$(find "$TMP/scan" -name "kyocera-sane_*_${SCAN_ARCH}.deb" -print -quit)"
-    [ -n "$DEB" ] || {
-        echo "SANE package for $SCAN_ARCH not found in archive" >&2
-        exit 1
-    }
+    [ -n "$DEB" ] || die "SANE package for $SCAN_ARCH not found in archive"
     dpkg-deb -x "$DEB" "$TMP/sane"
+    LIBKMIP_SRC="$TMP/sane/usr/lib/libkmip.so.1.0.705"
+    SANE_SRC="$TMP/sane/usr/lib/sane/libsane-kyocera.so.1.0.24"
+    SANE_CONF_SRC="$TMP/sane/etc/sane.d/kyocera.conf"
+    for f in "$LIBKMIP_SRC" "$SANE_SRC" "$SANE_CONF_SRC"; do
+        [ -f "$f" ] || die "unexpected SANE package layout: missing ${f#"$TMP"/sane/}"
+    done
+fi
 
+# --------------------------------------------------------------------------
+# Stage 2: write to the system.
+# --------------------------------------------------------------------------
+install -d -m 0755 "$STATE_DIR"
+if [ ! -f "$MANIFEST" ] && [ ! -f "$LAST_BACKUP" ] && [ -d "$SCANNER_DIR" ]; then
+    LEGACY_INSTALL=1
+    echo "note: earlier install without manifest detected; files will be replaced, not backed up" >&2
+elif [ -f "$LAST_BACKUP" ]; then
+    # Re-run or retry: keep the original backup set instead of starting a new one.
+    BACKUP="$ROOT$(cat "$LAST_BACKUP")"
+else
+    printf '%s\n' "$(rel "$BACKUP")" >"$LAST_BACKUP"
+fi
+touch "$MANIFEST"
+
+install -d -m 0755 "$ROOT/usr/share/cups/model/Kyocera"
+while IFS= read -r ppd; do
+    install_file "$ppd" "$ROOT/usr/share/cups/model/Kyocera/$(basename "$ppd")" 0644
+done <<<"$PPD_ALL"
+
+install -d -m 0755 "$ROOT/usr/lib/cups/filter"
+install_file "$FILTER_SRC" "$ROOT/usr/lib/cups/filter/rastertokpsl_amd64" 0755
+install_file "$SCRIPT_DIR/files/rastertokpsl" "$ROOT/usr/lib/cups/filter/rastertokpsl" 0755
+
+if [ "$PRINT_ONLY" = 0 ]; then
+    log "scanner files (SANE)"
     ARCH_DIR="$ROOT/usr/lib/$MULTIARCH"
     install -d -m 0755 "$ARCH_DIR/sane"
-
-    backup_file "$ARCH_DIR/libkmip.so.1.0.705"
-    install -m 0644 "$TMP/sane/usr/lib/libkmip.so.1.0.705" "$ARCH_DIR/libkmip.so.1.0.705"
-    record "$ARCH_DIR/libkmip.so.1.0.705"
-    backup_file "$ARCH_DIR/libkmip.so.1"
-    ln -sfn libkmip.so.1.0.705 "$ARCH_DIR/libkmip.so.1"
-    record "$ARCH_DIR/libkmip.so.1"
-
-    backup_file "$ARCH_DIR/sane/libsane-kyocera.so.1.0.24"
-    install -m 0644 "$TMP/sane/usr/lib/sane/libsane-kyocera.so.1.0.24" \
-        "$ARCH_DIR/sane/libsane-kyocera.so.1.0.24"
-    record "$ARCH_DIR/sane/libsane-kyocera.so.1.0.24"
-    backup_file "$ARCH_DIR/sane/libsane-kyocera.so.1"
-    ln -sfn libsane-kyocera.so.1.0.24 "$ARCH_DIR/sane/libsane-kyocera.so.1"
-    record "$ARCH_DIR/sane/libsane-kyocera.so.1"
+    install_file "$LIBKMIP_SRC" "$ARCH_DIR/libkmip.so.1.0.705" 0644
+    install_link libkmip.so.1.0.705 "$ARCH_DIR/libkmip.so.1"
+    install_file "$SANE_SRC" "$ARCH_DIR/sane/libsane-kyocera.so.1.0.24" 0644
+    install_link libsane-kyocera.so.1.0.24 "$ARCH_DIR/sane/libsane-kyocera.so.1"
 
     install -d -m 0755 "$ROOT/etc/sane.d"
-    backup_file "$ROOT/etc/sane.d/kyocera.conf"
-    install -m 0644 "$TMP/sane/etc/sane.d/kyocera.conf" "$ROOT/etc/sane.d/kyocera.conf"
-    record "$ROOT/etc/sane.d/kyocera.conf"
+    install_file "$SANE_CONF_SRC" "$ROOT/etc/sane.d/kyocera.conf" 0644
     if [ -f "$ROOT/etc/sane.d/dll.conf" ]; then
         if ! grep -qx 'kyocera' "$ROOT/etc/sane.d/dll.conf"; then
             printf 'kyocera\n' >>"$ROOT/etc/sane.d/dll.conf"
+            add_manifest_line '@dll.conf-line kyocera'
         fi
+    else
+        echo "warning: $ROOT/etc/sane.d/dll.conf not found; install sane-utils and re-run" >&2
     fi
 
     install -d -m 1777 "$SCANNER_DIR"
     # The vendor backend writes each scanned page under SCANNER_DIR and does
     # not always delete it.  Purge leftovers daily.
+    printf 'd %s 1777 root root 1d\n' "$SCANNER_DIR" >"$TMP/kyocera-scanner.conf"
     install -d -m 0755 "$ROOT/etc/tmpfiles.d"
-    backup_file "$ROOT/etc/tmpfiles.d/kyocera-scanner.conf"
-    cat >"$ROOT/etc/tmpfiles.d/kyocera-scanner.conf" <<EOF
-d $SCANNER_DIR 1777 root root 1d
-EOF
-    record "$ROOT/etc/tmpfiles.d/kyocera-scanner.conf"
+    install_file "$TMP/kyocera-scanner.conf" "$ROOT/etc/tmpfiles.d/kyocera-scanner.conf" 0644
 
     if [ -z "$ROOT" ]; then
         ldconfig
@@ -353,22 +414,18 @@ EOF
     fi
 fi
 
-# --------------------------------------------------------------------------
-# udev: the printer interface is used by CUPS, the vendor-specific scanner
-# interface needs to be reachable by the user running the scan app.  The
-# rule is only meaningful when the SANE backend is installed.
-# --------------------------------------------------------------------------
+# The udev rule grants the logged-in user access to the scanner interface, so
+# it is only installed together with the SANE driver.
 if [ "$PRINT_ONLY" = 0 ]; then
     log "udev rules"
     install -d -m 0755 "$ROOT/etc/udev/rules.d"
-    backup_file "$ROOT/etc/udev/rules.d/60-kyocera-gdi-mfp.rules"
     {
         echo '# Kyocera FS-10x0/11x0 GDI MFP: allow the active session to use the scanner.'
         for pid in $MODEL_PIDS; do
             echo "SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0482\", ATTR{idProduct}==\"$pid\", MODE=\"0660\", GROUP=\"lp\", TAG+=\"uaccess\""
         done
-    } >"$ROOT/etc/udev/rules.d/60-kyocera-gdi-mfp.rules"
-    record "$ROOT/etc/udev/rules.d/60-kyocera-gdi-mfp.rules"
+    } >"$TMP/60-kyocera-gdi-mfp.rules"
+    install_file "$TMP/60-kyocera-gdi-mfp.rules" "$ROOT/etc/udev/rules.d/60-kyocera-gdi-mfp.rules" 0644
     if [ -z "$ROOT" ]; then
         udevadm control --reload-rules
         for pid in $MODEL_PIDS; do
@@ -380,27 +437,11 @@ fi
 # --------------------------------------------------------------------------
 # CUPS queue
 # --------------------------------------------------------------------------
-log "CUPS queue"
-case "$DEVICE_MODEL" in
-*FS-1020MFP*) PPD_NAME=Kyocera_FS-1020MFPGDI.ppd ;;
-*FS-1025MFP*) PPD_NAME=Kyocera_FS-1025MFPGDI.ppd ;;
-*FS-1040*) PPD_NAME=Kyocera_FS-1040GDI.ppd ;;
-*FS-1060DN*) PPD_NAME=Kyocera_FS-1060DNGDI.ppd ;;
-*FS-1125MFP*) PPD_NAME=Kyocera_FS-1125MFPGDI.ppd ;;
-*FS-1120MFP* | *FS-1220MFP* | *FS-1320MFP* | *FS-1325MFP*)
-    PPD_NAME=Kyocera_FS-1120MFPGDI.ppd
-    case "$DEVICE_MODEL" in
-    *FS-1120MFP*) ;;
-    *) echo "warning: no dedicated PPD for $DEVICE_MODEL, using the FS-1120MFP PPD" >&2 ;;
-    esac
-    ;;
-*) die "unsupported model: $DEVICE_MODEL" ;;
-esac
 PPD="$ROOT/usr/share/cups/model/Kyocera/$PPD_NAME"
-[ -f "$PPD" ] || die "PPD not found: $PPD_NAME (unexpected archive layout)"
-log "ppd:    $PPD_NAME"
+[ -f "$PPD" ] || die "PPD not installed: $PPD"
 
 if [ -z "$ROOT" ]; then
+    log "CUPS queue"
     if lpstat -p "$QUEUE" >/dev/null 2>&1; then
         lpadmin -p "$QUEUE" -E -v "$DEVICE_URI" -P "$PPD"
     else

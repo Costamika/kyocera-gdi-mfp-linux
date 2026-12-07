@@ -44,7 +44,7 @@ if ! have lpinfo; then
     bad "cups-client not installed (lpinfo missing)"
     echo; echo "result: $PASS pass, $WARN warn, $FAIL fail"; exit 1
 fi
-usb_uri="$(lpinfo -v 2>/dev/null | sed 's/^direct //' | grep -m1 '^usb://Kyocera/' || true)"
+usb_uri="$(timeout 15 lpinfo -v 2>/dev/null | sed 's/^direct //' | grep -m1 '^usb://Kyocera/' || true)"
 if [ -n "$usb_uri" ]; then
     ok "USB device visible to CUPS: $usb_uri"
 else
@@ -223,7 +223,7 @@ elif [ -n "$kmip" ]; then
     warn "libkmip not in linker cache; run sudo ldconfig"
 fi
 if have scanimage; then
-    if scan_list="$(scanimage -L 2>"$TMP/scan.err")"; then
+    if scan_list="$(timeout 20 scanimage -L 2>"$TMP/scan.err")"; then
         if printf '%s\n' "$scan_list" | grep -qi kyocera; then
             ok "scanimage -L lists: $(printf '%s\n' "$scan_list" | grep -i kyocera | head -1)"
         else
@@ -333,7 +333,7 @@ fi
 
 if [ "$SCAN_TEST" = 1 ]; then
     section "active test: scan (keep the MFP powered; do not interrupt)"
-    dev="$(scanimage -L 2>/dev/null | sed -n "s/^device \`\(kyocera[^']*\)'.*/\1/p" | head -1)"
+    dev="$(timeout 20 scanimage -L 2>/dev/null | sed -n "s/^device \`\(kyocera[^']*\)'.*/\1/p" | head -1)"
     if [ -z "$dev" ]; then
         bad "no kyocera scanner device for scanimage"
     elif scanimage -d "$dev" --mode Gray --resolution 150 -o "$TMP/scan.png" >/dev/null 2>"$TMP/scan.err" &&

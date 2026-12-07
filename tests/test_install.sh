@@ -9,6 +9,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 fail() { echo "FAIL: $1" >&2; exit 1; }
+exists() { [ -e "$1" ] || [ -L "$1" ]; }
 
 # --------------------------------------------------------------------------
 # Fixtures: a print ZIP and a SANE ZIP shaped like the vendor archives.
@@ -88,23 +89,26 @@ export FIXTURES="$fix"
 export PATH="$bin:$PATH"
 export PRINT_ZIP_URL="https://example.invalid/print.zip"
 export SCAN_ZIP_URL="https://example.invalid/Kyocera_SANE_test.zip"
-export PRINT_ZIP_SHA256 SCAN_ZIP_SHA256
 PRINT_ZIP_SHA256="$(sha256sum "$fix/print.zip" | cut -d' ' -f1)"
 SCAN_ZIP_SHA256="$(sha256sum "$fix/scan.zip" | cut -d' ' -f1)"
+export PRINT_ZIP_SHA256 SCAN_ZIP_SHA256
 
+# run_install STAGE [flags...]: install into STAGE, output in $tmp/out.log.
 run_install() {
     DEVICE_URI="${DEVICE_URI:-usb://Kyocera/FS-1120MFP?serial=TEST}" \
         STAGE_ROOT="$1" bash "$repo/install.sh" --yes "${@:2}" >"$tmp/out.log" 2>&1
 }
+run_uninstall() {
+    STAGE_ROOT="$1" bash "$repo/install.sh" --uninstall >"$tmp/out.log" 2>&1
+}
 
 # --------------------------------------------------------------------------
-# Test: full staged install, then uninstall removes exactly what we added.
+# Full install: files, manifest format, dll.conf marker.
 # --------------------------------------------------------------------------
 stage="$tmp/stage"
-mkdir -p "$stage/etc/sane.d" "$stage/etc/cups"
+mkdir -p "$stage/etc/sane.d"
 printf 'other\n' >"$stage/etc/sane.d/dll.conf"
 printf 'preserved\n' >"$stage/etc/sane.d/kyocera.conf"
-
 run_install "$stage" || fail "staged install failed: $(cat "$tmp/out.log")"
 [ -x "$stage/usr/lib/cups/filter/rastertokpsl" ] || fail "wrapper not installed"
 [ -x "$stage/usr/lib/cups/filter/rastertokpsl_amd64" ] || fail "vendor filter not installed"
@@ -115,69 +119,110 @@ grep -qx 'kyocera' "$stage/etc/sane.d/dll.conf" || fail "dll.conf not updated"
 grep -q 'ppd:.*Kyocera_FS-1120MFPGDI.ppd' "$tmp/out.log" || fail "PPD choice not logged"
 MANIFEST="$stage/usr/local/kyocera/manifest"
 [ -f "$MANIFEST" ] || fail "manifest not written"
-grep -q 'usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd' "$MANIFEST" || fail "PPD not in manifest"
-
-STAGE_ROOT="$stage" LPSTAT="" bash "$repo/install.sh" --uninstall >"$tmp/out.log" 2>&1 ||
-    fail "staged uninstall failed: $(cat "$tmp/out.log")"
-[ -e "$stage/usr/lib/cups/filter/rastertokpsl" ] && fail "wrapper left behind"
-[ -e "$stage/usr/lib/cups/filter/rastertokpsl_amd64" ] && fail "vendor filter left behind"
-[ -e "$stage/usr/share/cups/model/Kyocera" ] && fail "PPD directory left behind"
-[ -e "$stage/etc/udev/rules.d/60-kyocera-gdi-mfp.rules" ] && fail "udev rule left behind"
-[ -e "$stage/usr/local/kyocera/manifest" ] && fail "manifest left behind"
-grep -qx 'kyocera' "$stage/etc/sane.d/dll.conf" && fail "dll.conf not cleaned"
-[ "$(cat "$stage/etc/sane.d/kyocera.conf")" = "preserved" ] ||
-    fail "pre-existing kyocera.conf was not restored"
+grep -qxF '/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd' "$MANIFEST" || fail "manifest paths not stage-relative"
+! grep -q "$stage" "$MANIFEST" || fail "manifest contains absolute stage path"
+grep -qxF '@dll.conf-line kyocera' "$MANIFEST" || fail "dll.conf change not recorded"
 
 # --------------------------------------------------------------------------
-# Test: install over a pre-manifest (legacy) install does not restore the old
-# files on uninstall.
+# Full uninstall: removes what was added and restores what was replaced.
 # --------------------------------------------------------------------------
-legacy="$tmp/legacy"
-mkdir -p "$legacy/usr/local/kyocera/scanner" "$legacy/usr/share/cups/model/Kyocera"
-printf 'old vendor ppd\n' >"$legacy/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd"
-run_install "$legacy" --print-only || fail "install over legacy failed: $(cat "$tmp/out.log")"
-grep -q 'earlier install without manifest' "$tmp/out.log" || fail "no legacy note"
-STAGE_ROOT="$legacy" bash "$repo/install.sh" --uninstall >"$tmp/out.log" 2>&1 ||
-    fail "uninstall after legacy install failed"
-[ -e "$legacy/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd" ] &&
-    fail "stale legacy PPD restored by uninstall"
+run_uninstall "$stage" || fail "staged uninstall failed: $(cat "$tmp/out.log")"
+exists "$stage/usr/lib/cups/filter/rastertokpsl" && fail "wrapper left behind"
+exists "$stage/usr/lib/cups/filter/rastertokpsl_amd64" && fail "vendor filter left behind"
+exists "$stage/usr/share/cups/model/Kyocera" && fail "PPD directory left behind"
+exists "$stage/etc/udev/rules.d/60-kyocera-gdi-mfp.rules" && fail "udev rule left behind"
+exists "$stage/usr/local/kyocera" && fail "state directory left behind"
+[ "$(cat "$stage/etc/sane.d/dll.conf")" = "other" ] || fail "dll.conf not restored to original"
+[ "$(cat "$stage/etc/sane.d/kyocera.conf")" = "preserved" ] || fail "pre-existing kyocera.conf not restored"
 
 # --------------------------------------------------------------------------
-# Test: FS-1325MFP maps explicitly to the FS-1120MFP PPD with a warning.
+# Re-run keeps the original backups (regression: LAST_BACKUP was overwritten).
+# --------------------------------------------------------------------------
+rerun="$tmp/rerun"
+mkdir -p "$rerun/etc/sane.d"
+printf 'ORIGINAL\n' >"$rerun/etc/sane.d/kyocera.conf"
+run_install "$rerun" || fail "first install failed"
+run_install "$rerun" || fail "second install failed"
+[ "$(sort "$rerun/usr/local/kyocera/manifest" | uniq -d | wc -l)" = 0 ] || fail "manifest has duplicate entries after re-run"
+run_uninstall "$rerun" || fail "uninstall after re-run failed"
+[ "$(cat "$rerun/etc/sane.d/kyocera.conf")" = "ORIGINAL" ] ||
+    fail "original kyocera.conf lost after re-run (got: $(cat "$rerun/etc/sane.d/kyocera.conf" 2>/dev/null))"
+
+# --------------------------------------------------------------------------
+# Staging is relocatable: a moved tree uninstalls correctly.
+# --------------------------------------------------------------------------
+moved_a="$tmp/moved-a"
+mkdir -p "$moved_a/etc/sane.d"
+printf 'ORIGINAL\n' >"$moved_a/etc/sane.d/kyocera.conf"
+run_install "$moved_a" || fail "install for relocation test failed"
+mv "$moved_a" "$tmp/moved-b"
+run_uninstall "$tmp/moved-b" || fail "uninstall of moved tree failed"
+exists "$tmp/moved-b/usr/lib/cups/filter/rastertokpsl" && fail "moved tree: wrapper left behind"
+[ "$(cat "$tmp/moved-b/etc/sane.d/kyocera.conf")" = "ORIGINAL" ] || fail "moved tree: original not restored"
+
+# --------------------------------------------------------------------------
+# dll.conf that already listed kyocera is not touched on uninstall.
+# --------------------------------------------------------------------------
+pre="$tmp/pre-dll"
+mkdir -p "$pre/etc/sane.d"
+printf 'kyocera\n' >"$pre/etc/sane.d/dll.conf"
+run_install "$pre" || fail "install with pre-existing dll line failed"
+exists "$pre/usr/local/kyocera/manifest" || fail "no manifest"
+grep -qxF '@dll.conf-line kyocera' "$pre/usr/local/kyocera/manifest" &&
+    fail "marker written although dll.conf already had kyocera"
+run_uninstall "$pre" || fail "uninstall failed"
+grep -qx 'kyocera' "$pre/etc/sane.d/dll.conf" || fail "pre-existing dll.conf line removed"
+
+# --------------------------------------------------------------------------
+# A failed SANE download must not leave the print driver half-installed.
+# --------------------------------------------------------------------------
+partial="$tmp/partial"
+mkdir -p "$partial"
+if SCAN_ZIP_SHA256=deadbeef run_install "$partial"; then
+    fail "bad SANE checksum was accepted"
+fi
+grep -q 'checksum mismatch for scan.zip' "$tmp/out.log" || fail "no SANE checksum error"
+exists "$partial/usr/lib/cups/filter/rastertokpsl" && fail "print driver installed despite SANE failure"
+exists "$partial/usr/share/cups/model/Kyocera" && fail "PPDs installed despite SANE failure"
+
+# --------------------------------------------------------------------------
+# Print-only: no scanner files, no udev rule, dll.conf untouched.
 # --------------------------------------------------------------------------
 stage2="$tmp/stage2"
-DEVICE_URI='usb://Kyocera/FS-1325MFP?serial=TEST'
-run_install "$stage2" --print-only || fail "FS-1325 install failed: $(cat "$tmp/out.log")"
+mkdir -p "$stage2/etc/sane.d"
+printf 'other\n' >"$stage2/etc/sane.d/dll.conf"
+DEVICE_URI='usb://Kyocera/FS-1325MFP?serial=TEST' run_install "$stage2" --print-only ||
+    fail "FS-1325 print-only install failed: $(cat "$tmp/out.log")"
 grep -q 'no dedicated PPD for FS-1325MFP' "$tmp/out.log" || fail "missing FS-1325 warning"
 grep -q 'ppd:.*Kyocera_FS-1120MFPGDI.ppd' "$tmp/out.log" || fail "wrong PPD for FS-1325"
-[ -e "$stage2/etc/udev/rules.d/60-kyocera-gdi-mfp.rules" ] &&
-    fail "udev rule installed with --print-only"
-[ -e "$stage2/etc/sane.d/kyocera.conf" ] && fail "scanner files installed with --print-only"
+exists "$stage2/etc/udev/rules.d/60-kyocera-gdi-mfp.rules" && fail "udev rule installed with --print-only"
+exists "$stage2/etc/sane.d/kyocera.conf" && fail "scanner files installed with --print-only"
+[ "$(cat "$stage2/etc/sane.d/dll.conf")" = "other" ] || fail "dll.conf changed with --print-only"
 
 # --------------------------------------------------------------------------
-# Test: unknown model fails instead of silently picking a PPD.
+# Unknown model fails before anything is written.
 # --------------------------------------------------------------------------
 stage3="$tmp/stage3"
-DEVICE_URI='usb://Kyocera/FS-9999?serial=TEST'
-if run_install "$stage3" --print-only; then
+mkdir -p "$stage3"
+if DEVICE_URI='usb://Kyocera/FS-9999?serial=TEST' run_install "$stage3" --print-only; then
     fail "unknown model was accepted"
 fi
 grep -q 'unsupported model: FS-9999' "$tmp/out.log" || fail "no unsupported-model error"
+[ -z "$(find "$stage3" -mindepth 1 -print -quit)" ] || fail "files written for unsupported model"
 
 # --------------------------------------------------------------------------
-# Test: checksum mismatch aborts before installing anything.
+# Print checksum mismatch aborts before anything is written.
 # --------------------------------------------------------------------------
 stage4="$tmp/stage4"
-PRINT_ZIP_SHA256="deadbeef"
-if run_install "$stage4" --print-only; then
-    fail "bad checksum was accepted"
+mkdir -p "$stage4"
+if PRINT_ZIP_SHA256=deadbeef run_install "$stage4" --print-only; then
+    fail "bad print checksum was accepted"
 fi
-grep -q 'checksum mismatch' "$tmp/out.log" || fail "no checksum error"
-[ -e "$stage4/usr/lib/cups/filter/rastertokpsl" ] && fail "files installed despite checksum mismatch"
-PRINT_ZIP_SHA256="$(sha256sum "$fix/print.zip" | cut -d' ' -f1)"
+grep -q 'checksum mismatch for print.zip' "$tmp/out.log" || fail "no print checksum error"
+[ -z "$(find "$stage4" -mindepth 1 -print -quit)" ] || fail "files written despite checksum mismatch"
 
 # --------------------------------------------------------------------------
-# Test: non-x86 architecture is rejected before downloading.
+# Non-x86 architecture is rejected before downloading.
 # --------------------------------------------------------------------------
 stage5="$tmp/stage5"
 if PATH="$armbin:$PATH" DEVICE_URI='usb://Kyocera/FS-1120MFP?serial=TEST' \
@@ -185,5 +230,40 @@ if PATH="$armbin:$PATH" DEVICE_URI='usb://Kyocera/FS-1120MFP?serial=TEST' \
     fail "ARM install was accepted"
 fi
 grep -q 'unsupported architecture: armv7l' "$tmp/out.log" || fail "no architecture error"
+
+# --------------------------------------------------------------------------
+# Fresh install after a clean uninstall is not mistaken for a legacy install:
+# the user's original file must come back on uninstall.
+# --------------------------------------------------------------------------
+fresh="$tmp/fresh"
+mkdir -p "$fresh/usr/share/cups/model/Kyocera"
+printf 'user-ppd\n' >"$fresh/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd"
+run_install "$fresh" || fail "fresh install failed"
+run_uninstall "$fresh" || fail "uninstall failed"
+printf 'user-ppd-2\n' >"$fresh/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd"
+run_install "$fresh" || fail "second fresh install failed"
+grep -q 'earlier install without manifest' "$tmp/out.log" && fail "fresh install treated as legacy"
+run_uninstall "$fresh" || fail "second uninstall failed"
+[ "$(cat "$fresh/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd" 2>/dev/null)" = "user-ppd-2" ] ||
+    fail "user PPD not restored after reinstall cycle"
+
+# --------------------------------------------------------------------------
+# Legacy install (scanner dir, no manifest): replaced, never restored.
+# --------------------------------------------------------------------------
+legacy="$tmp/legacy"
+mkdir -p "$legacy/usr/local/kyocera/scanner" "$legacy/usr/share/cups/model/Kyocera"
+printf 'old vendor ppd\n' >"$legacy/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd"
+run_install "$legacy" --print-only || fail "install over legacy failed: $(cat "$tmp/out.log")"
+grep -q 'earlier install without manifest' "$tmp/out.log" || fail "no legacy note"
+run_uninstall "$legacy" || fail "uninstall after legacy install failed"
+exists "$legacy/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd" &&
+    fail "stale legacy PPD restored by uninstall"
+
+# --------------------------------------------------------------------------
+# Uninstall on a system that was never installed succeeds.
+# --------------------------------------------------------------------------
+empty="$tmp/empty"
+mkdir -p "$empty"
+run_uninstall "$empty" || fail "uninstall on clean system failed"
 
 echo "OK: installer tests passed"

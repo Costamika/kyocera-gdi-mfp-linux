@@ -55,4 +55,24 @@ run 9 alice "$(printf 'a%.0s' {1..80})" 1 ''
 mapfile -t args < "$CAPTURE"
 [ "${#args[2]}" -le 31 ] || fail "title not trimmed: ${#args[2]}"
 
+# A newline in the title must not split it into extra arguments, which would
+# shift copies and options.
+run 10 alice "$(printf 'a\nb')" 3 'media=A4' /tmp/x
+mapfile -t args < "$CAPTURE"
+[ "${#args[@]}" = 5 ] || fail "newline in title changed argument count: ${#args[@]}"
+[ "${args[2]}" = ab ] || fail "newline title not joined: ${args[2]}"
+[ "${args[3]}" = 3 ] || fail "copies shifted by newline title: ${args[3]}"
+[ "${args[4]}" = 'media=A4' ] || fail "options shifted by newline title: ${args[4]}"
+
+# Accented Latin letters are transliterated, not dropped.
+run 11 alice 'Résumé café.pdf' 1 ''
+mapfile -t args < "$CAPTURE"
+[ "${args[2]}" = 'Resume cafe.pdf' ] || fail "accents not transliterated: ${args[2]}"
+
+# Invalid UTF-8 falls back to the printable ASCII bytes instead of failing.
+run 12 alice "$(printf 'bad\xff\xfe name')" 1 ''
+mapfile -t args < "$CAPTURE"
+[ "${args[2]}" = 'bad name' ] || fail "invalid UTF-8 not handled: ${args[2]}"
+[ "${args[3]}" = 1 ] || fail "copies lost after invalid UTF-8: ${args[3]}"
+
 echo "OK: wrapper tests passed"
