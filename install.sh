@@ -25,18 +25,21 @@ SCAN_ZIP_SHA256="${SCAN_ZIP_SHA256:-c490dc01722065a56615d9e383331ec3521f3ef18123
 
 # Root prefix; only useful for packaging/tests (e.g. STAGE_ROOT=/tmp/stage).
 ROOT="${STAGE_ROOT:-}"
+ROOT="${ROOT%/}"
 
 # USB IDs of the MFP models whose scanner interface needs udev access.
 MODEL_PIDS="0495 0496 0497 0498 04fd 04fe 04ff"
+# sha256 of wrapper releases shipped earlier; replacing one of them needs no backup.
+KNOWN_PREVIOUS_WRAPPER_SHA256="3360ee80d1c59a62257ec48a0faa8455e9c72ba6065292802e497da0a11dd24d dd4b3195590d4da990e7625a4e27fc48df54bdce04502ce99299947b418f50eb"
 # Installer state lives apart from the scanner scratch directory, so leftover
 # scans never affect how the installer behaves.
 STATE_DIR="$ROOT/var/lib/kyocera-gdi-mfp"
 MANIFEST="$STATE_DIR/manifest"
-LAST_BACKUP="$STATE_DIR/last-backup"
+MANIFEST_HEADER='# kyocera-gdi-mfp manifest v2'
+BACKUP_NAME_RE='^backup-[0-9]{8}-[0-9]{6}-[0-9]{9}$'
 SCANNER_DIR="$ROOT/usr/local/kyocera/scanner"
 # sha256 of wrapper releases that earlier versions of this installer shipped.
 # Replacing one of them does not need a backup: it is our own file.
-KNOWN_PREVIOUS_WRAPPER_SHA256="3360ee80d1c59a62257ec48a0faa8455e9c72ba6065292802e497da0a11dd24d dd4b3195590d4da990e7625a4e27fc48df54bdce04502ce99299947b418f50eb"
 QUEUE=""
 PPD_NAME=""
 
@@ -52,74 +55,165 @@ rel() { printf '%s\n' "${1#"$ROOT"}"; }
 # --------------------------------------------------------------------------
 # Manifest and backups
 # --------------------------------------------------------------------------
-add_manifest_line() { printf '%s\n' "$1" >>"$MANIFEST"; }
+# Manifest v2: one tab-separated record per line after the header.
+#   backup  NAME              backup directory (under STATE_DIR) holding saved files
+#   file    PATH              regular file created by the installer
+#   link    PATH  TARGET      symbolic link created by the installer
+#   replaced PATH NAME        pre-existing path replaced; NAME is its backup
+#   dll     kyocera           line appended to /etc/sane.d/dll.conf
+manifest_add() { printf '%s\n' "$(printf '%s\t' "$@" | sed 's/\t$//')" >>"$MANIFEST"; }
 
-recorded() {
-    [ -f "$MANIFEST" ] && grep -qxF -- "$(rel "$1")" "$MANIFEST"
+manifest_has_path() {
+    [ -f "$MANIFEST" ] && awk -F'\t' -v p="$1" '$2 == p { found = 1 } END { exit !found }' "$MANIFEST"
 }
 
-record() {
-    recorded "$1" || add_manifest_line "$(rel "$1")"
+manifest_backup_name() {
+    awk -F'\t' '$1 == "backup" { print $2; exit }' "$MANIFEST" 2>/dev/null || true
 }
 
-# Save the pre-install state of a path before the first write to it.  Skipped
-# when the path is already in the manifest (written by this installer), when
-# the existing file already equals the new one, or when it is a previous
-# release of our own wrapper.  The first backup of a path is kept.
-backup_file() {
-    local p="$1" src="${2:-}" r name sum
-    recorded "$p" && return 0
-    { [ -e "$p" ] || [ -L "$p" ]; } || return 0
-    if [ -f "$p" ] && [ ! -L "$p" ]; then
-        if [ -n "$src" ] && cmp -s "$p" "$src"; then
-            return 0
+manifest_ensure_backup_name() {
+    if [ -z "$(manifest_backup_name)" ]; then
+        manifest_add backup "backup-$(date +%Y%m%d-%H%M%S-%N)"
+    fi
+}
+
+valid_abs_path() {
+    local p="$1"
+    case "$p" in
+    /) return 1 ;;
+    /*) ;;
+    *) return 1 ;;
+    esac
+    case "$p" in *[[:cntrl:]]*) return 1 ;; esac
+    case "$p/" in */../* | */./*) return 1 ;; esac
+    return 0
+}
+
+# Refuse any path whose parent chain (below $ROOT) contains a symbolic link, so
+# that a manifest entry can never reach a file outside the staging tree.
+ancestors_are_plain() {
+    local cur="${1%/*}"
+    while [ -n "$cur" ] && [ "$cur" != "$ROOT" ] && [ "$cur" != "/" ]; do
+        if [ -L "$cur" ]; then
+            return 1
         fi
-        sum="$(sha256sum "$p" | cut -d' ' -f1)"
-        case " $KNOWN_PREVIOUS_WRAPPER_SHA256 " in
-        *" $sum "*) return 0 ;;
-        esac
-    fi
-    r="$(rel "$p")"
-    if [ -f "$BACKUP/restore.list" ] &&
-        awk -F'\t' -v r="$r" '$1 == r { found = 1 } END { exit !found }' "$BACKUP/restore.list"; then
-        return 0
-    fi
-    mkdir -p "$BACKUP"
-    name="$(printf '%s' "$r" | sed 's#^/##; s#/#__#g')"
-    cp -a "$p" "$BACKUP/$name"
-    printf '%s\t%s\n' "$r" "$name" >>"$BACKUP/restore.list"
+        cur="${cur%/*}"
+    done
+    return 0
 }
+
+# Validate the whole manifest before any deletion.  Any problem aborts the
+# uninstall with a diagnostic and nothing is removed.
+manifest_validate() {
+    local line n=0 type a b seen_names=" " backup_count=0
+    local -A seen_paths=()
+    [ -f "$MANIFEST" ] || return 1
+    if [ "$(head -n 1 "$MANIFEST")" != "$MANIFEST_HEADER" ]; then
+        echo "corrupt manifest: $MANIFEST has no v2 header; refusing to remove anything" >&2
+        return 1
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        [ "$n" -eq 1 ] && continue
+        IFS=$'\t' read -r type a b <<<"$line" || true
+        local bad=""
+        case "$type" in
+        backup)
+            [ -z "$b" ] && [[ "$a" =~ $BACKUP_NAME_RE ]] || bad="invalid backup record"
+            backup_count=$((backup_count + 1))
+            ;;
+        file)
+            [ -z "$b" ] && valid_abs_path "$a" || bad="invalid file record"
+            ;;
+        link)
+            valid_abs_path "$a" && [[ "$b" =~ ^[^/[:cntrl:]]+$ ]] && [ "$b" != "." ] && [ "$b" != ".." ] ||
+                bad="invalid link record"
+            ;;
+        replaced)
+            valid_abs_path "$a" && [[ "$b" =~ ^b[0-9]{4}$ ]] || bad="invalid replaced record"
+            ;;
+        dll)
+            [ "$a" = kyocera ] && [ -z "$b" ] || bad="invalid dll record"
+            ;;
+        *)
+            bad="unknown record type '$type'"
+            ;;
+        esac
+        if [ -z "$bad" ] && [ "$type" != backup ] && [ "$type" != dll ]; then
+            if [ -n "${seen_paths[$a]:-}" ]; then
+                bad="duplicate path"
+            fi
+            seen_paths[$a]=1
+        fi
+        if [ -z "$bad" ] && [ "$type" = replaced ]; then
+            case "$seen_names" in
+            *" $b "*) bad="duplicate backup name" ;;
+            esac
+            seen_names="$seen_names$b "
+        fi
+        if [ -n "$bad" ]; then
+            echo "corrupt manifest: line $n: $bad; refusing to remove anything" >&2
+            return 1
+        fi
+    done <"$MANIFEST"
+    if [ "$backup_count" -gt 1 ]; then
+        echo "corrupt manifest: more than one backup record; refusing to remove anything" >&2
+        return 1
+    fi
+    return 0
+}
+
+# Save a pre-existing path (regular file, directory entry or symlink) before it
+# is replaced, and record where the copy lives.
+save_replaced() {
+    local dest="$1" r n bname bdir
+    r="$(rel "$dest")"
+    if [ -d "$dest" ] && [ ! -L "$dest" ]; then
+        die "refusing to replace directory $dest"
+    fi
+    manifest_ensure_backup_name
+    bdir="$STATE_DIR/$(manifest_backup_name)"
+    n=$(awk -F'\t' '$1 == "replaced" { c++ } END { print c + 0 }' "$MANIFEST")
+    bname="$(printf 'b%04d' $((n + 1)))"
+    install -d -m 0700 "$bdir"
+    cp -a "$dest" "$bdir/$bname"
+    manifest_add replaced "$r" "$bname"
+}
+
 
 install_file() {
-    local src="$1" dest="$2" mode="$3"
-    backup_file "$dest" "$src"
+    local src="$1" dest="$2" mode="$3" r sum
+    r="$(rel "$dest")"
+    if ! manifest_has_path "$r"; then
+        if [ -f "$dest" ] && [ ! -L "$dest" ]; then
+            sum="$(sha256sum "$dest" | cut -d' ' -f1)"
+            if cmp -s "$dest" "$src" || [[ " $KNOWN_PREVIOUS_WRAPPER_SHA256 " == *" $sum "* ]]; then
+                manifest_add file "$r"
+            else
+                save_replaced "$dest"
+            fi
+        elif [ -e "$dest" ] || [ -L "$dest" ]; then
+            save_replaced "$dest"
+        else
+            manifest_add file "$r"
+        fi
+    fi
     install -m "$mode" "$src" "$dest"
-    record "$dest"
 }
 
 install_link() {
-    local target="$1" link="$2"
-    if [ ! -L "$link" ] || [ "$(readlink "$link")" != "$target" ]; then
-        backup_file "$link"
+    local target="$1" link="$2" r
+    r="$(rel "$link")"
+    if ! manifest_has_path "$r"; then
+        if [ -L "$link" ] && [ "$(readlink "$link")" = "$target" ]; then
+            manifest_add link "$r" "$target"
+        elif [ -e "$link" ] || [ -L "$link" ]; then
+            save_replaced "$link"
+        else
+            manifest_add link "$r" "$target"
+        fi
     fi
     ln -sfn "$target" "$link"
-    record "$link"
-}
-
-restore_backups() {
-    local bdir r name src
-    [ -f "$LAST_BACKUP" ] || return 0
-    bdir="$ROOT$(cat "$LAST_BACKUP")"
-    [ -f "$bdir/restore.list" ] || return 0
-    log "restoring files saved before the install from $bdir"
-    while IFS=$'\t' read -r r name; do
-        [ -n "$r" ] || continue
-        src="$bdir/$name"
-        { [ -e "$src" ] || [ -L "$src" ]; } || continue
-        mkdir -p "$(dirname "$ROOT$r")"
-        cp -a "$src" "$ROOT$r"
-    done <"$bdir/restore.list"
-    rm -rf "$bdir"
 }
 
 # --------------------------------------------------------------------------
@@ -206,40 +300,81 @@ legacy_remove() {
     fi
 }
 
-do_uninstall() {
-    if [ -z "$ROOT" ]; then
-        log "removing CUPS queues"
-        if ! lpstat -p >/dev/null 2>&1; then
-            echo "warning: cannot query CUPS (is it running?); queues may remain" >&2
+# Remove a path the manifest says we created.  Anything that is no longer the
+# object we created is left alone and reported.
+remove_created() {
+    local target="$2" p="$ROOT$1"
+    if [ -n "$target" ]; then
+        if [ -L "$p" ] && [ "$(readlink "$p")" = "$target" ]; then
+            rm -f "$p"
+        elif [ -e "$p" ] || [ -L "$p" ]; then
+            echo "warning: left $p alone (changed since install)" >&2
         fi
-        while IFS= read -r q; do
-            [ -n "$q" ] || continue
-            if lpstat -p "$q" >/dev/null 2>&1; then
-                lpadmin -x "$q" || true
-            fi
-        done < <(known_queues | sort -u)
+    elif [ -f "$p" ] && [ ! -L "$p" ]; then
+        rm -f "$p"
+    elif [ -e "$p" ] || [ -L "$p" ]; then
+        echo "warning: left $p alone (changed since install)" >&2
     fi
+}
+
+restore_replaced() {
+    local bname="$2" p="$ROOT$1" bdir src
+    bdir="$STATE_DIR/$(manifest_backup_name)"
+    src="$bdir/$bname"
+    if [ -d "$p" ] && [ ! -L "$p" ]; then
+        die "refusing to overwrite directory $p while restoring"
+    fi
+    { [ -e "$src" ] || [ -L "$src" ]; } || die "backup $src is missing; manifest kept"
+    mkdir -p "$(dirname "$p")"
+    rm -f "$p"
+    cp -a "$src" "$p"
+}
+
+do_uninstall() {
+    if [ ! -f "$MANIFEST" ]; then
+        legacy_remove
+        if [ -z "$ROOT" ]; then ldconfig; fi
+        log "done"
+        return 0
+    fi
+
+    manifest_validate || die "manifest is damaged; nothing was removed"
+
+    local type a b bdir
+    while IFS=$'\t' read -r type a b; do
+        case "$type" in
+        file | link | replaced)
+            ancestors_are_plain "$ROOT$a" ||
+                die "refusing: symbolic link in the path of $a; nothing was removed"
+            ;;
+        esac
+    done < <(tail -n +2 "$MANIFEST")
 
     log "removing installed files"
-    if [ -f "$MANIFEST" ]; then
-        while IFS= read -r entry; do
-            case "$entry" in
-            "") ;;
-            "@dll.conf-line kyocera")
-                if [ -f "$ROOT/etc/sane.d/dll.conf" ]; then
-                    sed -i '/^kyocera$/d' "$ROOT/etc/sane.d/dll.conf"
-                fi
-                ;;
-            @*) ;;
-            *) rm -f "$ROOT$entry" ;;
-            esac
-        done <"$MANIFEST"
-        restore_backups
-    else
-        legacy_remove
-    fi
+    while IFS=$'\t' read -r type a b; do
+        case "$type" in
+        file) remove_created "$a" "" ;;
+        link) remove_created "$a" "$b" ;;
+        dll)
+            if [ -f "$ROOT/etc/sane.d/dll.conf" ]; then
+                sed -i '/^kyocera$/d' "$ROOT/etc/sane.d/dll.conf"
+            fi
+            ;;
+        esac
+    done < <(tail -n +2 "$MANIFEST")
 
-    rm -f "$MANIFEST" "$LAST_BACKUP"
+    while IFS=$'\t' read -r type a b; do
+        if [ "$type" = replaced ]; then
+            log "restoring $a"
+            restore_replaced "$a" "$b"
+        fi
+    done < <(tail -n +2 "$MANIFEST")
+
+    bdir="$STATE_DIR/$(manifest_backup_name)"
+    if [ -n "$(manifest_backup_name)" ] && [ -d "$bdir" ] && [ ! -L "$bdir" ]; then
+        rm -rf "$bdir"
+    fi
+    rm -f "$MANIFEST"
     rmdir "$ROOT/usr/share/cups/model/Kyocera" 2>/dev/null || true
     rmdir "$SCANNER_DIR" 2>/dev/null || true
     rmdir "$ROOT/usr/local/kyocera" 2>/dev/null || true
@@ -283,7 +418,6 @@ main() {
 
     SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
     TMP="$(mktemp -d)"
-    BACKUP="$STATE_DIR/backup-$(date +%Y%m%d-%H%M%S-%N)"
     trap cleanup EXIT
 
     if [ "$UNINSTALL" = 1 ]; then
@@ -380,13 +514,10 @@ main() {
     # Stage 2: write to the system.
     # --------------------------------------------------------------------------
     install -d -m 0755 "$STATE_DIR"
-    if [ -f "$LAST_BACKUP" ]; then
-        # Re-run or retry: keep the original backup set instead of starting a new one.
-        BACKUP="$ROOT$(cat "$LAST_BACKUP")"
-    else
-        printf '%s\n' "$(rel "$BACKUP")" >"$LAST_BACKUP"
+    if [ ! -f "$MANIFEST" ]; then
+        printf '%s\n' "$MANIFEST_HEADER" >"$MANIFEST"
     fi
-    touch "$MANIFEST"
+    manifest_ensure_backup_name
 
     install -d -m 0755 "$ROOT/usr/share/cups/model/Kyocera"
     while IFS= read -r ppd; do
@@ -411,7 +542,7 @@ main() {
         if [ -f "$ROOT/etc/sane.d/dll.conf" ]; then
             if ! grep -qx 'kyocera' "$ROOT/etc/sane.d/dll.conf"; then
                 printf 'kyocera\n' >>"$ROOT/etc/sane.d/dll.conf"
-                add_manifest_line '@dll.conf-line kyocera'
+                manifest_add dll kyocera
             fi
         else
             echo "warning: $ROOT/etc/sane.d/dll.conf not found; install sane-utils and re-run" >&2

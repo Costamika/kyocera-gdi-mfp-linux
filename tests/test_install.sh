@@ -119,9 +119,9 @@ grep -qx 'kyocera' "$stage/etc/sane.d/dll.conf" || fail "dll.conf not updated"
 grep -q 'ppd:.*Kyocera_FS-1120MFPGDI.ppd' "$tmp/out.log" || fail "PPD choice not logged"
 MANIFEST="$stage/var/lib/kyocera-gdi-mfp/manifest"
 [ -f "$MANIFEST" ] || fail "manifest not written"
-grep -qxF '/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd' "$MANIFEST" || fail "manifest paths not stage-relative"
+grep -qxF $'file\t/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd' "$MANIFEST" || fail "manifest paths not stage-relative"
 ! grep -q "$stage" "$MANIFEST" || fail "manifest contains absolute stage path"
-grep -qxF '@dll.conf-line kyocera' "$MANIFEST" || fail "dll.conf change not recorded"
+grep -qxF $'dll\tkyocera' "$MANIFEST" || fail "dll.conf change not recorded"
 
 # --------------------------------------------------------------------------
 # Full uninstall: removes what was added and restores what was replaced.
@@ -169,7 +169,7 @@ mkdir -p "$pre/etc/sane.d"
 printf 'kyocera\n' >"$pre/etc/sane.d/dll.conf"
 run_install "$pre" || fail "install with pre-existing dll line failed"
 exists "$pre/var/lib/kyocera-gdi-mfp/manifest" || fail "no manifest"
-grep -qxF '@dll.conf-line kyocera' "$pre/var/lib/kyocera-gdi-mfp/manifest" &&
+grep -qxF $'dll\tkyocera' "$pre/var/lib/kyocera-gdi-mfp/manifest" &&
     fail "marker written although dll.conf already had kyocera"
 run_uninstall "$pre" || fail "uninstall failed"
 grep -qx 'kyocera' "$pre/etc/sane.d/dll.conf" || fail "pre-existing dll.conf line removed"
@@ -276,6 +276,81 @@ exists "$legacy/usr/lib/cups/filter/rastertokpsl" && fail "legacy wrapper restor
 exists "$legacy/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd" && fail "legacy PPD restored"
 exists "$legacy/usr/lib/$arch/libkmip.so.1" && fail "dangling libkmip link restored"
 [ "$(cat "$legacy/usr/local/kyocera/scanner/page.bin")" = "user-scan" ] || fail "scan file touched"
+
+# --------------------------------------------------------------------------
+# Manifest safety: a damaged or hostile manifest must stop uninstall before
+# anything is removed, and no entry may reach outside the staging tree.
+# --------------------------------------------------------------------------
+outside="$tmp/outside"
+mkdir -p "$outside"
+
+# expect_refusal NAME STAGE_DIR: uninstall must fail and touch nothing.
+expect_refusal() {
+    local name="$1" st="$2"
+    if run_uninstall "$st"; then
+        fail "$name: uninstall accepted a damaged manifest"
+    fi
+    exists "$st/var/lib/kyocera-gdi-mfp/manifest" || fail "$name: manifest removed after refusal"
+}
+
+mk_manifest() { # STAGE_DIR, then manifest lines (header added automatically)
+    local st="$1"; shift
+    mkdir -p "$st/var/lib/kyocera-gdi-mfp"
+    { echo '# kyocera-gdi-mfp manifest v2'; printf '%s\n' "$@"; } >"$st/var/lib/kyocera-gdi-mfp/manifest"
+}
+
+# 1. ../ traversal in a file entry
+st="$tmp/m-dotdot"; mkdir -p "$st"; printf 'canary\n' >"$outside/canary-1"
+mk_manifest "$st" $'file\t/../outside/canary-1'
+expect_refusal "../ traversal" "$st"
+[ "$(cat "$outside/canary-1")" = canary ] || fail "../ traversal: file outside STAGE_ROOT removed"
+
+# 2. symbolic link in a parent directory pointing outside the stage
+st="$tmp/m-symparent"; mkdir -p "$st/usr"; ln -s "$outside" "$st/usr/lib"; printf 'canary\n' >"$outside/canary-2"
+mk_manifest "$st" $'file\t/usr/lib/canary-2'
+expect_refusal "symlinked parent" "$st"
+[ "$(cat "$outside/canary-2")" = canary ] || fail "symlinked parent: file outside STAGE_ROOT removed"
+
+# 3. empty record
+st="$tmp/m-empty"; mkdir -p "$st"; printf 'canary\n' >"$st/keep"
+mk_manifest "$st" "" $'file\t/keep'
+expect_refusal "empty record" "$st"
+[ -f "$st/keep" ] || fail "empty record: nothing should be removed"
+
+# 4. duplicate path records
+st="$tmp/m-dup"; mkdir -p "$st"; printf 'x\n' >"$st/dup"
+mk_manifest "$st" $'file\t/dup' $'file\t/dup'
+expect_refusal "duplicate record" "$st"
+
+# 5. unknown record type (for example an old '@' marker)
+st="$tmp/m-marker"; mkdir -p "$st"; printf 'x\n' >"$st/victim"
+mk_manifest "$st" '@unknown-marker' $'file\t/victim'
+expect_refusal "unknown marker" "$st"
+[ -f "$st/victim" ] || fail "unknown marker: victim removed"
+
+# 6. backup record pointing outside the state directory
+st="$tmp/m-backup"; mkdir -p "$st"; printf 'x\n' >"$st/victim"
+mk_manifest "$st" $'backup\t../../../outside' $'replaced\t/victim\tb0001'
+expect_refusal "backup name traversal" "$st"
+
+# 7. replaced record whose backup name is not in the expected form
+st="$tmp/m-bname"; mkdir -p "$st"; printf 'x\n' >"$st/victim"
+mk_manifest "$st" $'backup\tbackup-20260101-000000-000000000' $'replaced\t/victim\t../escape'
+expect_refusal "replaced name traversal" "$st"
+[ -f "$st/victim" ] || fail "replaced name traversal: victim touched"
+
+# 8. binary garbage and missing header
+st="$tmp/m-garbage"; mkdir -p "$st/var/lib/kyocera-gdi-mfp"; printf '\x00\xff junk\nfile\t/x\n' >"$st/var/lib/kyocera-gdi-mfp/manifest"
+expect_refusal "garbage manifest" "$st"
+st="$tmp/m-noheader"; mkdir -p "$st"; mk_manifest "$st" $'file\t/x'
+sed -i '1d' "$st/var/lib/kyocera-gdi-mfp/manifest"
+expect_refusal "missing header" "$st"
+
+# 9. a valid manifest still uninstalls normally
+st="$tmp/m-valid"; mkdir -p "$st/usr/lib"; printf 'x\n' >"$st/usr/lib/ours"
+mk_manifest "$st" $'file\t/usr/lib/ours'
+run_uninstall "$st" || fail "valid manifest rejected: $(cat "$tmp/out.log")"
+exists "$st/usr/lib/ours" && fail "valid manifest: our file not removed"
 
 # --------------------------------------------------------------------------
 # Uninstall on a system that was never installed succeeds.
