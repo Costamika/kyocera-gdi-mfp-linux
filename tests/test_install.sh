@@ -119,9 +119,22 @@ grep -qx 'kyocera' "$stage/etc/sane.d/dll.conf" || fail "dll.conf not updated"
 grep -q 'ppd:.*Kyocera_FS-1120MFPGDI.ppd' "$tmp/out.log" || fail "PPD choice not logged"
 MANIFEST="$stage/var/lib/kyocera-gdi-mfp/manifest"
 [ -f "$MANIFEST" ] || fail "manifest not written"
-grep -qxF $'file\t/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd' "$MANIFEST" || fail "manifest paths not stage-relative"
+grep -q $'^file\t/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd\t' "$MANIFEST" || fail "manifest paths not stage-relative"
 ! grep -q "$stage" "$MANIFEST" || fail "manifest contains absolute stage path"
 grep -qxF $'dll\tkyocera' "$MANIFEST" || fail "dll.conf change not recorded"
+
+# Identities: every recorded file carries the sha256 of what was installed;
+# a replaced path carries its backup identity and the installed identity.
+idt="$tmp/identities"; mkdir -p "$idt/etc/sane.d"; printf 'ORIG\n' >"$idt/etc/sane.d/kyocera.conf"
+run_install "$idt" || fail "install for identity test failed"
+mf="$idt/var/lib/kyocera-gdi-mfp/manifest"
+ppd="$idt/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd"
+want="$(sha256sum "$ppd" | cut -d' ' -f1)"
+grep -q $'^file\t/usr/share/cups/model/Kyocera/Kyocera_FS-1120MFPGDI.ppd\t'"$want"'$' "$mf" || fail "PPD identity not recorded"
+rep_line="$(grep $'^replaced\t/etc/sane.d/kyocera.conf\t' "$mf")" || fail "replaced record missing"
+[ "$(cut -f5 <<<"$rep_line")" = "$(sha256sum "$idt/etc/sane.d/kyocera.conf" | cut -d' ' -f1)" ] || fail "installed identity of replaced file wrong"
+[ "$(cut -f4 <<<"$rep_line")" = "$(printf 'ORIG\n' | sha256sum | cut -d' ' -f1)" ] || fail "backup identity wrong"
+run_uninstall "$idt" || fail "uninstall after identity test failed"
 
 # --------------------------------------------------------------------------
 # Full uninstall: removes what was added and restores what was replaced.
@@ -354,7 +367,7 @@ expect_refusal() {
 mk_manifest() { # STAGE_DIR, then manifest lines (header added automatically)
     local st="$1"; shift
     mkdir -p "$st/var/lib/kyocera-gdi-mfp"
-    { echo '# kyocera-gdi-mfp manifest v2'; if [ $# -gt 0 ]; then printf '%s\n' "$@"; fi; } >"$st/var/lib/kyocera-gdi-mfp/manifest"
+    { echo '# kyocera-gdi-mfp manifest v3'; if [ $# -gt 0 ]; then printf '%s\n' "$@"; fi; } >"$st/var/lib/kyocera-gdi-mfp/manifest"
 }
 
 # 1. ../ traversal in a file entry
@@ -406,7 +419,7 @@ expect_refusal "missing header" "$st"
 
 # 9. a valid manifest still uninstalls normally
 st="$tmp/m-valid"; mkdir -p "$st/usr/lib/cups/filter"; printf 'x\n' >"$st/usr/lib/cups/filter/rastertokpsl"
-mk_manifest "$st" $'file\t/usr/lib/cups/filter/rastertokpsl'
+mk_manifest "$st" $'file\t/usr/lib/cups/filter/rastertokpsl\t?'
 run_uninstall "$st" || fail "valid manifest rejected: $(cat "$tmp/out.log")"
 exists "$st/usr/lib/cups/filter/rastertokpsl" && fail "valid manifest: our file not removed"
 
@@ -473,13 +486,13 @@ grep -q 'was not created by this installer' "$tmp/out.log" || fail "no ownership
 [ "$(wc -l <"$QUEUES_FILE")" = 3 ] || fail "preflight changed queues"
 
 # Q5: install accepts a queue recorded in its own manifest.
-mkdir -p "$q4/var/lib/kyocera-gdi-mfp"; printf '%s\n' '# kyocera-gdi-mfp manifest v2' >"$q4/var/lib/kyocera-gdi-mfp/manifest"
+mkdir -p "$q4/var/lib/kyocera-gdi-mfp"; printf '%s\n' '# kyocera-gdi-mfp manifest v3' >"$q4/var/lib/kyocera-gdi-mfp/manifest"
 printf 'queue\tKyocera_FS-1120MFP\n' >>"$q4/var/lib/kyocera-gdi-mfp/manifest"
 ( STAGE_ROOT="$q4" source "$repo/install.sh"; QUEUE=Kyocera_FS-1120MFP; preflight_queue ) || fail "preflight rejected own queue"
 
 # Q6: configure_queue creates and records the queue; a second run does not duplicate the record.
 q6="$tmp/q6"; mkdir -p "$q6/var/lib/kyocera-gdi-mfp"; reset_queues
-printf '%s\n' '# kyocera-gdi-mfp manifest v2' >"$q6/var/lib/kyocera-gdi-mfp/manifest"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' >"$q6/var/lib/kyocera-gdi-mfp/manifest"
 ( STAGE_ROOT="$q6" source "$repo/install.sh"
   QUEUE=Kyocera_FS-1025MFP; DEVICE_URI='usb://Kyocera/FS-1025MFP?serial=T'; DEVICE_MODEL=FS-1025MFP; PPD=/x.ppd
   configure_queue ) || fail "configure_queue failed"
@@ -565,11 +578,13 @@ run_uninstall "$nv" || fail "uninstall on clean system failed"
 # --------------------------------------------------------------------------
 bn="$tmp/backup-names"; mkdir -p "$bn/usr/lib/cups/filter" "$bn/etc/sane.d"
 printf 'first\n' >"$bn/usr/lib/cups/filter/rastertokpsl"; printf 'second\n' >"$bn/etc/sane.d/kyocera.conf"
-mkdir -p "$bn/var/lib/kyocera-gdi-mfp"; printf '%s\n' '# kyocera-gdi-mfp manifest v2' >"$bn/var/lib/kyocera-gdi-mfp/manifest"
+mkdir -p "$bn/var/lib/kyocera-gdi-mfp"; printf '%s\n' '# kyocera-gdi-mfp manifest v3' >"$bn/var/lib/kyocera-gdi-mfp/manifest"
 ( STAGE_ROOT="$bn" source "$repo/install.sh"
   save_replaced "$bn/usr/lib/cups/filter/rastertokpsl"
   save_replaced "$bn/etc/sane.d/kyocera.conf"
-  printf 'changed1\n' >"$bn/usr/lib/cups/filter/rastertokpsl"; printf 'changed2\n' >"$bn/etc/sane.d/kyocera.conf" ) || fail "save_replaced failed"
+  printf 'changed1\n' >"$bn/usr/lib/cups/filter/rastertokpsl"; printf 'changed2\n' >"$bn/etc/sane.d/kyocera.conf"
+  manifest_refresh_identity /usr/lib/cups/filter/rastertokpsl
+  manifest_refresh_identity /etc/sane.d/kyocera.conf ) || fail "save_replaced failed"
 [ "$(grep -c '^replaced' "$bn/var/lib/kyocera-gdi-mfp/manifest")" = 2 ] || fail "expected two replaced records"
 [ "$(cut -f3 "$bn/var/lib/kyocera-gdi-mfp/manifest" | grep -c '^b')" = 2 ] || fail "backup names not unique"
 run_uninstall "$bn" || fail "uninstall with two replaced files failed: $(cat "$tmp/out.log")"
@@ -621,7 +636,7 @@ for rec in $'file\t/home/user/important.txt' $'link\t/home/user/important.txt\tx
     expect_refusal "unmanaged record: $rec" "$al"
     [ "$(cat "$al/home/user/important.txt")" = important ] || fail "unmanaged record touched user file"
 done
-mk_manifest "$al" $'file\t/etc/sane.d/kyocera.conf'
+mk_manifest "$al" $'file\t/etc/sane.d/kyocera.conf\t?'
 run_uninstall "$al" || fail "managed path rejected"
 
 # --------------------------------------------------------------------------

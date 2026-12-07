@@ -54,7 +54,7 @@ ba44b6d316d3b63d3ba6b1a7550cdb82c2aa346bd7b0508267350b35c80e87be \
 # scans never affect how the installer behaves.
 STATE_DIR="$ROOT/var/lib/kyocera-gdi-mfp"
 MANIFEST="$STATE_DIR/manifest"
-MANIFEST_HEADER='# kyocera-gdi-mfp manifest v2'
+MANIFEST_HEADER='# kyocera-gdi-mfp manifest v3'
 LPINFO="${LPINFO:-lpinfo}"
 LPSTAT="${LPSTAT:-lpstat}"
 LPADMIN="${LPADMIN:-lpadmin}"
@@ -75,18 +75,34 @@ rel() { printf '%s\n' "${1#"$ROOT"}"; }
 # --------------------------------------------------------------------------
 # Manifest and backups
 # --------------------------------------------------------------------------
-# Manifest v2: one tab-separated record per line after the header.
-#   backup  NAME              backup directory (under STATE_DIR) holding saved files
-#   file    PATH              regular file created by the installer
-#   link    PATH  TARGET      symbolic link created by the installer
-#   replaced PATH NAME        pre-existing path replaced; NAME is its backup
-#   dll     kyocera           line appended to /etc/sane.d/dll.conf
-#   queue   NAME              CUPS queue created by the installer
-#   dir     PATH              directory created by the installer (removed only if empty)
+# Manifest v3: one tab-separated record per line after the header.
+#   backup   NAME                    backup directory (under STATE_DIR)
+#   file     PATH  ID                regular file created by the installer
+#   link     PATH  TARGET            symbolic link created by the installer
+#   replaced PATH  BNAME  BID  IID   pre-existing path replaced; BNAME is its
+#                                    backup; BID/IID identify backup/installed
+#   dir      PATH                    directory created by the installer
+#   dll      kyocera                 line appended to /etc/sane.d/dll.conf
+#   queue    NAME                    CUPS queue created by the installer
+# ID/BID/IID is an object identity: a sha256 for a regular file, "->TARGET"
+# for a symbolic link, "dir" for a directory, "?" when unknown (migrated).
+# --------------------------------------------------------------------------
 manifest_add() { printf '%s\n' "$(printf '%s\t' "$@" | sed 's/\t$//')" >>"$MANIFEST"; }
 
 manifest_has_path() {
-    [ -f "$MANIFEST" ] && awk -F'\t' -v p="$1" '$2 == p { found = 1 } END { exit !found }' "$MANIFEST"
+    [ -f "$MANIFEST" ] && awk -F'\t' -v p="$1" '($1 == "file" || $1 == "link" || $1 == "replaced" || $1 == "dir") && $2 == p { found = 1 } END { exit !found }' "$MANIFEST"
+}
+
+manifest_record_type() {
+    awk -F'\t' -v p="$1" '($1 == "file" || $1 == "link" || $1 == "replaced" || $1 == "dir") && $2 == p { print $1; exit }' "$MANIFEST" 2>/dev/null || true
+}
+
+# Replace the record for PATH with the given line (same position in the file).
+manifest_replace_path() {
+    local p="$1" line="$2" tmp="$MANIFEST.tmp"
+    awk -F'\t' -v p="$p" -v line="$line" '
+        !done && ($1 == "file" || $1 == "link" || $1 == "replaced" || $1 == "dir") && $2 == p { print line; done = 1; next }
+        { print }' "$MANIFEST" >"$tmp" && mv "$tmp" "$MANIFEST"
 }
 
 manifest_backup_name() {
@@ -99,9 +115,40 @@ manifest_ensure_backup_name() {
     fi
 }
 
-# The only paths the installer ever writes.  Manifest records and install
-# targets outside these lists are refused, so a damaged or hand-edited manifest
-# cannot point at /home or any other system file.
+# Identity of the object at PATH, without following a final symbolic link.
+object_id() {
+    local p="$1"
+    if [ -L "$p" ]; then
+        printf -- '->%s\n' "$(readlink "$p")"
+    elif [ -f "$p" ]; then
+        sha256sum "$p" | cut -d' ' -f1
+    elif [ -d "$p" ]; then
+        printf 'dir\n'
+    else
+        printf 'missing\n'
+    fi
+}
+
+# Refresh the installed identity of a record after the installer wrote it.
+manifest_refresh_identity() {
+    local r="$1" p="$ROOT$1" t
+    t="$(manifest_record_type "$r")"
+    case "$t" in
+    file) manifest_replace_path "$r" "$(printf 'file\t%s\t%s' "$r" "$(object_id "$p")")" ;;
+    replaced)
+        local bname bid
+        bname="$(awk -F'\t' -v p="$r" '$1 == "replaced" && $2 == p { print $3 }' "$MANIFEST")"
+        bid="$(awk -F'\t' -v p="$r" '$1 == "replaced" && $2 == p { print $4 }' "$MANIFEST")"
+        manifest_replace_path "$r" "$(printf 'replaced\t%s\t%s\t%s\t%s' "$r" "$bname" "$bid" "$(object_id "$p")")"
+        ;;
+    esac
+}
+
+# Sanity check for identities written by this installer or migrated.
+identity_ok() {
+    [[ "$1" =~ ^([0-9a-f]{64}|->[^[:cntrl:]]+|dir|missing|\?)$ ]]
+}
+
 managed_file_path() {
     case "$1" in
     /usr/lib/cups/filter/rastertokpsl | /usr/lib/cups/filter/rastertokpsl_amd64 | \
@@ -128,8 +175,14 @@ managed_dir_path() {
     return 1
 }
 
-# Refuse any path whose parent chain (below $ROOT) contains a symbolic link, so
-# that a manifest entry can never reach a file outside the staging tree.
+# Refuse to create or write anything at PATH if a symbolic link sits in its
+# parent chain (below $ROOT), so nothing lands outside the staging tree.
+ensure_writable_path() {
+    local p="$1"
+    ancestors_are_plain "$p" || die "refusing to write $p: a parent directory is a symbolic link"
+}
+
+# Refuse any path whose parent chain (below $ROOT) contains a symbolic link.
 ancestors_are_plain() {
     local cur="${1%/*}"
     while [ -n "$cur" ] && [ "$cur" != "$ROOT" ] && [ "$cur" != "/" ]; do
@@ -141,42 +194,37 @@ ancestors_are_plain() {
     return 0
 }
 
-# Refuse to create or write anything at PATH if a symbolic link sits in its
-# parent chain (below $ROOT), so nothing lands outside the staging tree.
-ensure_writable_path() {
-    local p="$1"
-    ancestors_are_plain "$p" || die "refusing to write $p: a parent directory is a symbolic link"
-}
-
 # Validate the whole manifest before any deletion.  Any problem aborts the
 # uninstall with a diagnostic and nothing is removed.
 manifest_validate() {
-    local line n=0 type a b seen_names=" " backup_count=0
+    local line n=0 type a b c d seen_names=" " backup_count=0
     local -A seen_paths=()
     [ -f "$MANIFEST" ] || return 1
     if [ "$(head -n 1 "$MANIFEST")" != "$MANIFEST_HEADER" ]; then
-        echo "corrupt manifest: $MANIFEST has no v2 header; refusing to remove anything" >&2
+        echo "corrupt manifest: $MANIFEST has no v3 header; refusing to remove anything" >&2
         return 1
     fi
     while IFS= read -r line || [ -n "$line" ]; do
         n=$((n + 1))
         [ "$n" -eq 1 ] && continue
-        IFS=$'\t' read -r type a b <<<"$line" || true
+        IFS=$'\t' read -r type a b c d <<<"$line" || true
         local bad=""
         case "$type" in
         backup)
-            [ -z "$b" ] && [[ "$a" =~ $BACKUP_NAME_RE ]] || bad="invalid backup record"
+            [ -z "$c" ] && [ -z "$d" ] && [[ "$a" =~ $BACKUP_NAME_RE ]] && [ -z "$b" ] ||
+                bad="invalid backup record"
             backup_count=$((backup_count + 1))
             ;;
         file)
-            [ -z "$b" ] && managed_file_path "$a" || bad="invalid or unmanaged file record"
+            [ -z "$c" ] && managed_file_path "$a" && identity_ok "$b" || bad="invalid or unmanaged file record"
             ;;
         link)
-            managed_file_path "$a" && [[ "$b" =~ ^[^/[:cntrl:]]+$ ]] && [ "$b" != "." ] && [ "$b" != ".." ] ||
-                bad="invalid or unmanaged link record"
+            managed_file_path "$a" && [[ "$b" =~ ^[^/[:cntrl:]]+$ ]] && [ "$b" != "." ] && [ "$b" != ".." ] &&
+                [ -z "$c" ] || bad="invalid or unmanaged link record"
             ;;
         replaced)
-            managed_file_path "$a" && [[ "$b" =~ ^b[0-9]{4}$ ]] || bad="invalid or unmanaged replaced record"
+            managed_file_path "$a" && [[ "$b" =~ ^b[0-9]{4}$ ]] && identity_ok "$c" && identity_ok "$d" ||
+                bad="invalid or unmanaged replaced record"
             ;;
         dll)
             [ "$a" = kyocera ] && [ -z "$b" ] || bad="invalid dll record"
@@ -191,7 +239,7 @@ manifest_validate() {
             bad="unknown record type '$type'"
             ;;
         esac
-        if [ -z "$bad" ] && [ "$type" != backup ] && [ "$type" != dll ]; then
+        if [ -z "$bad" ] && [ "$type" != backup ] && [ "$type" != dll ] && [ "$type" != queue ]; then
             if [ -n "${seen_paths[$a]:-}" ]; then
                 bad="duplicate path"
             fi
@@ -215,10 +263,10 @@ manifest_validate() {
     return 0
 }
 
-# Save a pre-existing path (regular file, directory entry or symlink) before it
-# is replaced, and record where the copy lives.
+# Save a pre-existing path (regular file or symlink) before it is replaced.
+# The installed identity is filled in after the new file is written.
 save_replaced() {
-    local dest="$1" r n bname bdir
+    local dest="$1" r n bname bdir bid
     r="$(rel "$dest")"
     if [ -d "$dest" ] && [ ! -L "$dest" ]; then
         die "refusing to replace directory $dest"
@@ -229,12 +277,10 @@ save_replaced() {
     bname="$(printf 'b%04d' $((n + 1)))"
     install -d -m 0700 "$bdir"
     cp -a "$dest" "$bdir/$bname"
-    manifest_add replaced "$r" "$bname"
+    bid="$(object_id "$bdir/$bname")"
+    manifest_add replaced "$r" "$bname" "$bid" "-"
 }
 
-
-# Create a directory tree below ROOT and record every directory this call
-# created.  Directories that already existed are never recorded.
 ensure_dir() {
     local mode="$1" p="$2" d m i=0 n
     local -a missing=()
@@ -256,36 +302,34 @@ ensure_dir() {
     [ -d "$p" ] || die "could not create directory $p"
 }
 
-# Three cases for a destination path (see README "Safe removal"):
-#   new        absent before install            -> recorded as file, removed on uninstall
-#   replaced   existed, different content       -> backed up, restored on uninstall
-#   unchanged  existing identical file/link      -> left as it is and not recorded
-# A previous release of our own wrapper counts as "new": it is ours to remove.
+KNOWN_PREVIOUS_WRAPPER_SHA256_LIST=" $KNOWN_PREVIOUS_WRAPPER_SHA256 "
+
 install_file() {
     local src="$1" dest="$2" mode="$3" r sum
     ensure_writable_path "$dest"
     r="$(rel "$dest")"
     managed_file_path "$r" || die "refusing to install unmanaged path $r"
-    if ! manifest_has_path "$r"; then
-        if [ -f "$dest" ] && [ ! -L "$dest" ]; then
-            if cmp -s "$dest" "$src"; then
-                return 0
-            fi
-            sum="$(sha256sum "$dest" | cut -d' ' -f1)"
-            if [[ " $KNOWN_PREVIOUS_WRAPPER_SHA256 " == *" $sum "* ]]; then
-                manifest_add file "$r"
-            else
-                save_replaced "$dest"
-            fi
-        elif [ -e "$dest" ] || [ -L "$dest" ]; then
-            save_replaced "$dest"
-        else
-            manifest_add file "$r"
+    if manifest_has_path "$r"; then
+        : # already ours: refresh below
+    elif [ -f "$dest" ] && [ ! -L "$dest" ]; then
+        if cmp -s "$dest" "$src"; then
+            return 0
         fi
+        sum="$(sha256sum "$dest" | cut -d' ' -f1)"
+        if [[ "$KNOWN_PREVIOUS_WRAPPER_SHA256_LIST" == *" $sum "* ]]; then
+            manifest_add file "$r" "?"
+        else
+            save_replaced "$dest"
+        fi
+    elif [ -e "$dest" ] || [ -L "$dest" ]; then
+        save_replaced "$dest"
+    else
+        manifest_add file "$r" "?"
     fi
     # Never write through a symbolic link: replace the link itself.
     if [ -L "$dest" ]; then rm -f "$dest"; fi
     install -m "$mode" "$src" "$dest"
+    manifest_refresh_identity "$r"
 }
 
 install_link() {
@@ -306,6 +350,7 @@ install_link() {
         manifest_add link "$r" "$target"
     fi
     ln -sfn "$target" "$link"
+    manifest_refresh_identity "$r"
 }
 
 # --------------------------------------------------------------------------
@@ -395,7 +440,7 @@ configure_queue() {
 # manifest is kept, so the removal can be retried.
 uninstall_queues() {
     local type a b
-    while IFS=$'\t' read -r type a b; do
+    while IFS=$'\t' read -r type a b c d; do
         [ "$type" = queue ] || continue
         cups_running || die "CUPS is not running; cannot remove queue $a; manifest kept"
         if queue_exists "$a"; then
@@ -498,7 +543,7 @@ do_uninstall() {
     manifest_validate || die "manifest is damaged; nothing was removed"
 
     local type a b bdir
-    while IFS=$'\t' read -r type a b; do
+    while IFS=$'\t' read -r type a b c d; do
         case "$type" in
         file | link | replaced | dir)
             ancestors_are_plain "$ROOT$a" ||
@@ -510,7 +555,7 @@ do_uninstall() {
     uninstall_queues
 
     log "removing installed files"
-    while IFS=$'\t' read -r type a b; do
+    while IFS=$'\t' read -r type a b c d; do
         case "$type" in
         file) remove_created "$a" "" ;;
         link) remove_created "$a" "$b" ;;
@@ -522,7 +567,7 @@ do_uninstall() {
         esac
     done < <(tail -n +2 "$MANIFEST")
 
-    while IFS=$'\t' read -r type a b; do
+    while IFS=$'\t' read -r type a b c d; do
         if [ "$type" = replaced ]; then
             log "restoring $a"
             restore_replaced "$a" "$b"
@@ -534,7 +579,7 @@ do_uninstall() {
         rm -rf "$bdir"
     fi
     local -a dirs=()
-    while IFS=$'\t' read -r type a b; do
+    while IFS=$'\t' read -r type a b c d; do
         [ "$type" = dir ] && dirs=("$a" "${dirs[@]}")
     done < <(tail -n +2 "$MANIFEST")
     for a in "${dirs[@]}"; do
