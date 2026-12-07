@@ -40,35 +40,7 @@ KNOWN_PREVIOUS_WRAPPER_SHA256="3360ee80d1c59a62257ec48a0faa8455e9c72ba6065292802
 QUEUE=""
 PPD_NAME=""
 
-PRINT_ONLY=0
-ASSUME_YES=0
-UNINSTALL=0
-for arg in "$@"; do
-    case "$arg" in
-    --print-only) PRINT_ONLY=1 ;;
-    --yes | -y) ASSUME_YES=1 ;;
-    --uninstall) UNINSTALL=1 ;;
-    -h | --help)
-        sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
-        exit 0
-        ;;
-    *)
-        echo "unknown option: $arg" >&2
-        exit 2
-        ;;
-    esac
-done
-
-if [ "$(id -u)" -ne 0 ] && [ -z "$ROOT" ]; then
-    echo "run as root: sudo $0 $*" >&2
-    exit 1
-fi
-
-SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-TMP="$(mktemp -d)"
-BACKUP="$STATE_DIR/backup-$(date +%Y%m%d-%H%M%S-%N)"
 cleanup() { rm -rf "$TMP"; }
-trap cleanup EXIT
 
 log() { printf '\n== %s\n' "$*"; }
 die() { echo "error: $*" >&2; exit 1; }
@@ -284,201 +256,229 @@ do_uninstall() {
     fi
 }
 
-if [ "$UNINSTALL" = 1 ]; then
-    do_uninstall
-    exit 0
-fi
+main() {
+    PRINT_ONLY=0
+    ASSUME_YES=0
+    UNINSTALL=0
+    for arg in "$@"; do
+        case "$arg" in
+        --print-only) PRINT_ONLY=1 ;;
+        --yes | -y) ASSUME_YES=1 ;;
+        --uninstall) UNINSTALL=1 ;;
+        -h | --help)
+            sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *)
+            echo "unknown option: $arg" >&2
+            exit 2
+            ;;
+        esac
+    done
 
-# --------------------------------------------------------------------------
-# Architecture guard.  Both vendor payloads are 32/64-bit x86 only.
-# --------------------------------------------------------------------------
-machine="$(uname -m)"
-case "$machine" in
-i386 | i486 | i586 | i686)
-    PRINT_BITS=32bit
-    SCAN_ARCH=i386
-    MULTIARCH=i386-linux-gnu
-    ;;
-x86_64)
-    PRINT_BITS=64bit
-    SCAN_ARCH=amd64
-    MULTIARCH=x86_64-linux-gnu
-    ;;
-*)
-    die "unsupported architecture: $machine (the Kyocera vendor drivers are x86 only)"
-    ;;
-esac
-
-# --------------------------------------------------------------------------
-# Preconditions and device
-# --------------------------------------------------------------------------
-for bin in curl unzip dpkg-deb tar sha256sum; do
-    command -v "$bin" >/dev/null 2>&1 || {
-        echo "missing required command: $bin" >&2
-        echo "install with: apt install cups cups-client unzip curl" >&2
+    if [ "$(id -u)" -ne 0 ] && [ -z "$ROOT" ]; then
+        echo "run as root: sudo $0 $*" >&2
         exit 1
-    }
-done
+    fi
 
-if [ -z "$ROOT" ]; then
-    for bin in lpinfo lpadmin lpstat; do
+    SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+    TMP="$(mktemp -d)"
+    BACKUP="$STATE_DIR/backup-$(date +%Y%m%d-%H%M%S-%N)"
+    trap cleanup EXIT
+
+    if [ "$UNINSTALL" = 1 ]; then
+        do_uninstall
+        exit 0
+    fi
+
+    # --------------------------------------------------------------------------
+    # Architecture guard.  Both vendor payloads are 32/64-bit x86 only.
+    # --------------------------------------------------------------------------
+    machine="$(uname -m)"
+    case "$machine" in
+    i386 | i486 | i586 | i686)
+        PRINT_BITS=32bit
+        SCAN_ARCH=i386
+        MULTIARCH=i386-linux-gnu
+        ;;
+    x86_64)
+        PRINT_BITS=64bit
+        SCAN_ARCH=amd64
+        MULTIARCH=x86_64-linux-gnu
+        ;;
+    *)
+        die "unsupported architecture: $machine (the Kyocera vendor drivers are x86 only)"
+        ;;
+    esac
+
+    # --------------------------------------------------------------------------
+    # Preconditions and device
+    # --------------------------------------------------------------------------
+    for bin in curl unzip dpkg-deb tar sha256sum; do
         command -v "$bin" >/dev/null 2>&1 || {
-            echo "missing required command: $bin (install cups-client)" >&2
+            echo "missing required command: $bin" >&2
+            echo "install with: apt install cups cups-client unzip curl" >&2
             exit 1
         }
     done
-    detect_device
-else
-    DEVICE_URI="${DEVICE_URI:-usb://Kyocera/FS-1120MFP?serial=TEST}"
-    DEVICE_MODEL="$(printf '%s\n' "$DEVICE_URI" | sed -n 's#^usb://[^/]*/\([^?]*\).*#\1#p')"
-    QUEUE="Kyocera_${DEVICE_MODEL//[^A-Za-z0-9_.-]/_}"
-fi
-select_ppd
 
-if [ "$ASSUME_YES" = 0 ] && [ -z "$ROOT" ] && [ -t 0 ]; then
-    printf 'Install Kyocera driver for %s? [Y/n] ' "$DEVICE_MODEL"
-    read -r answer
-    case "$answer" in
-    "" | y | Y | yes | YES) ;;
-    *) echo "aborted" >&2; exit 1 ;;
-    esac
-fi
+    if [ -z "$ROOT" ]; then
+        for bin in lpinfo lpadmin lpstat; do
+            command -v "$bin" >/dev/null 2>&1 || {
+                echo "missing required command: $bin (install cups-client)" >&2
+                exit 1
+            }
+        done
+        detect_device
+    else
+        DEVICE_URI="${DEVICE_URI:-usb://Kyocera/FS-1120MFP?serial=TEST}"
+        DEVICE_MODEL="$(printf '%s\n' "$DEVICE_URI" | sed -n 's#^usb://[^/]*/\([^?]*\).*#\1#p')"
+        QUEUE="Kyocera_${DEVICE_MODEL//[^A-Za-z0-9_.-]/_}"
+    fi
+    select_ppd
 
-# --------------------------------------------------------------------------
-# Stage 1: download and verify everything; nothing in the system is touched.
-# --------------------------------------------------------------------------
-log "print driver"
-fetch "$PRINT_ZIP_URL" "$TMP/print.zip" "$PRINT_ZIP_SHA256"
-unzip -q -o "$TMP/print.zip" -d "$TMP/print"
-mkdir -p "$TMP/print-extract"
-tar -xzf "$TMP/print/Linux/$PRINT_BITS/Global/English.tar.gz" -C "$TMP/print-extract"
+    if [ "$ASSUME_YES" = 0 ] && [ -z "$ROOT" ] && [ -t 0 ]; then
+        printf 'Install Kyocera driver for %s? [Y/n] ' "$DEVICE_MODEL"
+        read -r answer
+        case "$answer" in
+        "" | y | Y | yes | YES) ;;
+        *) echo "aborted" >&2; exit 1 ;;
+        esac
+    fi
 
-FILTER_SRC="$(find "$TMP/print-extract" -name rastertokpsl -type f -print -quit)"
-[ -n "$FILTER_SRC" ] || die "unexpected archive layout: rastertokpsl not found"
-PPD_SRC="$(find "$TMP/print-extract" -name "$PPD_NAME" -type f -print -quit)"
-[ -n "$PPD_SRC" ] || die "unexpected archive layout: $PPD_NAME not found"
-PPD_ALL="$(find "$TMP/print-extract" -name 'Kyocera_FS-*GDI.ppd' -type f)"
+    # --------------------------------------------------------------------------
+    # Stage 1: download and verify everything; nothing in the system is touched.
+    # --------------------------------------------------------------------------
+    log "print driver"
+    fetch "$PRINT_ZIP_URL" "$TMP/print.zip" "$PRINT_ZIP_SHA256"
+    unzip -q -o "$TMP/print.zip" -d "$TMP/print"
+    mkdir -p "$TMP/print-extract"
+    tar -xzf "$TMP/print/Linux/$PRINT_BITS/Global/English.tar.gz" -C "$TMP/print-extract"
 
-if [ "$PRINT_ONLY" = 0 ]; then
-    log "scanner driver (SANE)"
-    fetch "$SCAN_ZIP_URL" "$TMP/scan.zip" "$SCAN_ZIP_SHA256"
-    unzip -q -o "$TMP/scan.zip" -d "$TMP/scan"
-    DEB="$(find "$TMP/scan" -name "kyocera-sane_*_${SCAN_ARCH}.deb" -print -quit)"
-    [ -n "$DEB" ] || die "SANE package for $SCAN_ARCH not found in archive"
-    dpkg-deb -x "$DEB" "$TMP/sane"
-    LIBKMIP_SRC="$TMP/sane/usr/lib/libkmip.so.1.0.705"
-    SANE_SRC="$TMP/sane/usr/lib/sane/libsane-kyocera.so.1.0.24"
-    SANE_CONF_SRC="$TMP/sane/etc/sane.d/kyocera.conf"
-    for f in "$LIBKMIP_SRC" "$SANE_SRC" "$SANE_CONF_SRC"; do
-        [ -f "$f" ] || die "unexpected SANE package layout: missing ${f#"$TMP"/sane/}"
-    done
-fi
+    FILTER_SRC="$(find "$TMP/print-extract" -name rastertokpsl -type f -print -quit)"
+    [ -n "$FILTER_SRC" ] || die "unexpected archive layout: rastertokpsl not found"
+    PPD_SRC="$(find "$TMP/print-extract" -name "$PPD_NAME" -type f -print -quit)"
+    [ -n "$PPD_SRC" ] || die "unexpected archive layout: $PPD_NAME not found"
+    PPD_ALL="$(find "$TMP/print-extract" -name 'Kyocera_FS-*GDI.ppd' -type f)"
 
-# --------------------------------------------------------------------------
-# Stage 2: write to the system.
-# --------------------------------------------------------------------------
-install -d -m 0755 "$STATE_DIR"
-if [ -f "$LAST_BACKUP" ]; then
-    # Re-run or retry: keep the original backup set instead of starting a new one.
-    BACKUP="$ROOT$(cat "$LAST_BACKUP")"
-else
-    printf '%s\n' "$(rel "$BACKUP")" >"$LAST_BACKUP"
-fi
-touch "$MANIFEST"
+    if [ "$PRINT_ONLY" = 0 ]; then
+        log "scanner driver (SANE)"
+        fetch "$SCAN_ZIP_URL" "$TMP/scan.zip" "$SCAN_ZIP_SHA256"
+        unzip -q -o "$TMP/scan.zip" -d "$TMP/scan"
+        DEB="$(find "$TMP/scan" -name "kyocera-sane_*_${SCAN_ARCH}.deb" -print -quit)"
+        [ -n "$DEB" ] || die "SANE package for $SCAN_ARCH not found in archive"
+        dpkg-deb -x "$DEB" "$TMP/sane"
+        LIBKMIP_SRC="$TMP/sane/usr/lib/libkmip.so.1.0.705"
+        SANE_SRC="$TMP/sane/usr/lib/sane/libsane-kyocera.so.1.0.24"
+        SANE_CONF_SRC="$TMP/sane/etc/sane.d/kyocera.conf"
+        for f in "$LIBKMIP_SRC" "$SANE_SRC" "$SANE_CONF_SRC"; do
+            [ -f "$f" ] || die "unexpected SANE package layout: missing ${f#"$TMP"/sane/}"
+        done
+    fi
 
-install -d -m 0755 "$ROOT/usr/share/cups/model/Kyocera"
-while IFS= read -r ppd; do
-    install_file "$ppd" "$ROOT/usr/share/cups/model/Kyocera/$(basename "$ppd")" 0644
-done <<<"$PPD_ALL"
+    # --------------------------------------------------------------------------
+    # Stage 2: write to the system.
+    # --------------------------------------------------------------------------
+    install -d -m 0755 "$STATE_DIR"
+    if [ -f "$LAST_BACKUP" ]; then
+        # Re-run or retry: keep the original backup set instead of starting a new one.
+        BACKUP="$ROOT$(cat "$LAST_BACKUP")"
+    else
+        printf '%s\n' "$(rel "$BACKUP")" >"$LAST_BACKUP"
+    fi
+    touch "$MANIFEST"
 
-install -d -m 0755 "$ROOT/usr/lib/cups/filter"
-install_file "$FILTER_SRC" "$ROOT/usr/lib/cups/filter/rastertokpsl_amd64" 0755
-install_file "$SCRIPT_DIR/files/rastertokpsl" "$ROOT/usr/lib/cups/filter/rastertokpsl" 0755
+    install -d -m 0755 "$ROOT/usr/share/cups/model/Kyocera"
+    while IFS= read -r ppd; do
+        install_file "$ppd" "$ROOT/usr/share/cups/model/Kyocera/$(basename "$ppd")" 0644
+    done <<<"$PPD_ALL"
 
-if [ "$PRINT_ONLY" = 0 ]; then
-    log "scanner files (SANE)"
-    ARCH_DIR="$ROOT/usr/lib/$MULTIARCH"
-    install -d -m 0755 "$ARCH_DIR/sane"
-    install_file "$LIBKMIP_SRC" "$ARCH_DIR/libkmip.so.1.0.705" 0644
-    install_link libkmip.so.1.0.705 "$ARCH_DIR/libkmip.so.1"
-    install_file "$SANE_SRC" "$ARCH_DIR/sane/libsane-kyocera.so.1.0.24" 0644
-    install_link libsane-kyocera.so.1.0.24 "$ARCH_DIR/sane/libsane-kyocera.so.1"
+    install -d -m 0755 "$ROOT/usr/lib/cups/filter"
+    install_file "$FILTER_SRC" "$ROOT/usr/lib/cups/filter/rastertokpsl_amd64" 0755
+    install_file "$SCRIPT_DIR/files/rastertokpsl" "$ROOT/usr/lib/cups/filter/rastertokpsl" 0755
 
-    install -d -m 0755 "$ROOT/etc/sane.d"
-    install_file "$SANE_CONF_SRC" "$ROOT/etc/sane.d/kyocera.conf" 0644
-    if [ -f "$ROOT/etc/sane.d/dll.conf" ]; then
-        if ! grep -qx 'kyocera' "$ROOT/etc/sane.d/dll.conf"; then
-            printf 'kyocera\n' >>"$ROOT/etc/sane.d/dll.conf"
-            add_manifest_line '@dll.conf-line kyocera'
+    if [ "$PRINT_ONLY" = 0 ]; then
+        log "scanner files (SANE)"
+        ARCH_DIR="$ROOT/usr/lib/$MULTIARCH"
+        install -d -m 0755 "$ARCH_DIR/sane"
+        install_file "$LIBKMIP_SRC" "$ARCH_DIR/libkmip.so.1.0.705" 0644
+        install_link libkmip.so.1.0.705 "$ARCH_DIR/libkmip.so.1"
+        install_file "$SANE_SRC" "$ARCH_DIR/sane/libsane-kyocera.so.1.0.24" 0644
+        install_link libsane-kyocera.so.1.0.24 "$ARCH_DIR/sane/libsane-kyocera.so.1"
+
+        install -d -m 0755 "$ROOT/etc/sane.d"
+        install_file "$SANE_CONF_SRC" "$ROOT/etc/sane.d/kyocera.conf" 0644
+        if [ -f "$ROOT/etc/sane.d/dll.conf" ]; then
+            if ! grep -qx 'kyocera' "$ROOT/etc/sane.d/dll.conf"; then
+                printf 'kyocera\n' >>"$ROOT/etc/sane.d/dll.conf"
+                add_manifest_line '@dll.conf-line kyocera'
+            fi
+        else
+            echo "warning: $ROOT/etc/sane.d/dll.conf not found; install sane-utils and re-run" >&2
+        fi
+
+        install -d -m 1777 "$SCANNER_DIR"
+        # The vendor backend writes each scanned page under SCANNER_DIR and does
+        # not always delete it.  Purge leftovers daily.
+        printf 'd %s 1777 root root 1d\n' "$SCANNER_DIR" >"$TMP/kyocera-scanner.conf"
+        install -d -m 0755 "$ROOT/etc/tmpfiles.d"
+        install_file "$TMP/kyocera-scanner.conf" "$ROOT/etc/tmpfiles.d/kyocera-scanner.conf" 0644
+
+        if [ -z "$ROOT" ]; then
+            ldconfig
+            systemd-tmpfiles --create /etc/tmpfiles.d/kyocera-scanner.conf 2>/dev/null || true
+        fi
+    fi
+
+    # The udev rule grants the logged-in user access to the scanner interface, so
+    # it is only installed together with the SANE driver.
+    if [ "$PRINT_ONLY" = 0 ]; then
+        log "udev rules"
+        install -d -m 0755 "$ROOT/etc/udev/rules.d"
+        {
+            echo '# Kyocera FS-10x0/11x0 GDI MFP: allow the active session to use the scanner.'
+            for pid in $MODEL_PIDS; do
+                echo "SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0482\", ATTR{idProduct}==\"$pid\", MODE=\"0660\", GROUP=\"lp\", TAG+=\"uaccess\""
+            done
+        } >"$TMP/60-kyocera-gdi-mfp.rules"
+        install_file "$TMP/60-kyocera-gdi-mfp.rules" "$ROOT/etc/udev/rules.d/60-kyocera-gdi-mfp.rules" 0644
+        if [ -z "$ROOT" ]; then
+            udevadm control --reload-rules
+            for pid in $MODEL_PIDS; do
+                udevadm trigger --subsystem-match=usb --attr-match=idProduct="$pid" 2>/dev/null || true
+            done
+        fi
+    fi
+
+    # --------------------------------------------------------------------------
+    # CUPS queue
+    # --------------------------------------------------------------------------
+    PPD="$ROOT/usr/share/cups/model/Kyocera/$PPD_NAME"
+    [ -f "$PPD" ] || die "PPD not installed: $PPD"
+
+    if [ -z "$ROOT" ]; then
+        log "CUPS queue"
+        if lpstat -p "$QUEUE" >/dev/null 2>&1; then
+            lpadmin -p "$QUEUE" -E -v "$DEVICE_URI" -P "$PPD"
+        else
+            lpadmin -p "$QUEUE" -E -v "$DEVICE_URI" -P "$PPD" \
+                -D "Kyocera $DEVICE_MODEL (USB)" -L "USB"
+        fi
+        # A single failed job must not block everything queued behind it.
+        lpadmin -p "$QUEUE" -o printer-error-policy=abort-job
+
+        log "verifying"
+        lpstat -p "$QUEUE" -v
+        if [ "$PRINT_ONLY" = 0 ] && command -v scanimage >/dev/null 2>&1; then
+            scanimage -L | grep -i kyocera || echo "  scanner not listed yet; replug the USB cable"
         fi
     else
-        echo "warning: $ROOT/etc/sane.d/dll.conf not found; install sane-utils and re-run" >&2
+        log "STAGE_ROOT set: skipping CUPS queue and service calls"
     fi
 
-    install -d -m 1777 "$SCANNER_DIR"
-    # The vendor backend writes each scanned page under SCANNER_DIR and does
-    # not always delete it.  Purge leftovers daily.
-    printf 'd %s 1777 root root 1d\n' "$SCANNER_DIR" >"$TMP/kyocera-scanner.conf"
-    install -d -m 0755 "$ROOT/etc/tmpfiles.d"
-    install_file "$TMP/kyocera-scanner.conf" "$ROOT/etc/tmpfiles.d/kyocera-scanner.conf" 0644
+    printf '\nInstalled.\n  print:  lp -d %s file.pdf\n  scan:   scanimage -L                 # find the kyocera:... device name\n          scanimage -d '"'"'kyocera:libusb:NNN:NNN'"'"' -o scan.png\n  remove: sudo %s --uninstall\n' "$QUEUE" "$0"
+}
 
-    if [ -z "$ROOT" ]; then
-        ldconfig
-        systemd-tmpfiles --create /etc/tmpfiles.d/kyocera-scanner.conf 2>/dev/null || true
-    fi
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
 fi
-
-# The udev rule grants the logged-in user access to the scanner interface, so
-# it is only installed together with the SANE driver.
-if [ "$PRINT_ONLY" = 0 ]; then
-    log "udev rules"
-    install -d -m 0755 "$ROOT/etc/udev/rules.d"
-    {
-        echo '# Kyocera FS-10x0/11x0 GDI MFP: allow the active session to use the scanner.'
-        for pid in $MODEL_PIDS; do
-            echo "SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0482\", ATTR{idProduct}==\"$pid\", MODE=\"0660\", GROUP=\"lp\", TAG+=\"uaccess\""
-        done
-    } >"$TMP/60-kyocera-gdi-mfp.rules"
-    install_file "$TMP/60-kyocera-gdi-mfp.rules" "$ROOT/etc/udev/rules.d/60-kyocera-gdi-mfp.rules" 0644
-    if [ -z "$ROOT" ]; then
-        udevadm control --reload-rules
-        for pid in $MODEL_PIDS; do
-            udevadm trigger --subsystem-match=usb --attr-match=idProduct="$pid" 2>/dev/null || true
-        done
-    fi
-fi
-
-# --------------------------------------------------------------------------
-# CUPS queue
-# --------------------------------------------------------------------------
-PPD="$ROOT/usr/share/cups/model/Kyocera/$PPD_NAME"
-[ -f "$PPD" ] || die "PPD not installed: $PPD"
-
-if [ -z "$ROOT" ]; then
-    log "CUPS queue"
-    if lpstat -p "$QUEUE" >/dev/null 2>&1; then
-        lpadmin -p "$QUEUE" -E -v "$DEVICE_URI" -P "$PPD"
-    else
-        lpadmin -p "$QUEUE" -E -v "$DEVICE_URI" -P "$PPD" \
-            -D "Kyocera $DEVICE_MODEL (USB)" -L "USB"
-    fi
-    # A single failed job must not block everything queued behind it.
-    lpadmin -p "$QUEUE" -o printer-error-policy=abort-job
-
-    log "verifying"
-    lpstat -p "$QUEUE" -v
-    if [ "$PRINT_ONLY" = 0 ] && command -v scanimage >/dev/null 2>&1; then
-        scanimage -L | grep -i kyocera || echo "  scanner not listed yet; replug the USB cable"
-    fi
-else
-    log "STAGE_ROOT set: skipping CUPS queue and service calls"
-fi
-
-cat <<EOF
-
-Installed.
-  print:  lp -d $QUEUE file.pdf
-  scan:   scanimage -L                 # find the kyocera:... device name
-          scanimage -d 'kyocera:libusb:NNN:NNN' -o scan.png
-  remove: sudo $0 --uninstall
-EOF
