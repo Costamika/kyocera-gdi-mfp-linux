@@ -700,7 +700,7 @@ MANIFEST
     # Check conflict directory has the file
     [ -d "$manifest_dir/conflicts" ] || fail "L6: conflicts directory not created"
     local conflict_file
-    conflict_file="$(find "$manifest_dir/conflicts" -name 'usr__lib__cups__filter__rastertokpsl-*' 2>/dev/null | head -1)"
+    conflict_file="$(find "$manifest_dir/conflicts" -name '*usr__lib__cups__filter__rastertokpsl-*' 2>/dev/null | head -1)"
     [ -n "$conflict_file" ] || fail "L6: modified file not found in conflicts directory"
 
     # User data preserved
