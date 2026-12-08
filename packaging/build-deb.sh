@@ -90,50 +90,79 @@ set -e
 MANIFEST="/var/lib/kyocera-gdi-mfp/manifest"
 QUEUE_NAME_RE='^Kyocera_[A-Za-z0-9_.-]+$'
 
-# Fail-closed manifest validation: any problem means no queues are removed.
-# The manifest must have the v3 header and every queue record must be exactly
-# "queue\tNAME" with a well-formed queue name (compatible with install.sh's
-# manifest_validate()).  No partial removal: on any error the script exits
-# without touching any queue.
-validate_manifest() {
-    [ -f "$MANIFEST" ] || return 0
+# Fail-closed manifest validation with queue collection.
+# Validates the ENTIRE manifest (header, all record types, field counts,
+# queue name format).  Only when the manifest is fully valid does it print
+# queue names (one per line) to stdout and return 0.  Any problem - unknown
+# record type, malformed record, bad queue name, symlink manifest, missing
+# header - causes a non-zero return with no output, so no queue is ever
+# removed.  Validation and queue collection happen in a single pass over the
+# same file descriptor, so the validated data and the removed queues are
+# always consistent.  The last line is processed even if it lacks a trailing
+# LF (read returns non-zero but still populates the variable).
+validated_queues() {
+    [ -L "$MANIFEST" ] && return 1        # symlink manifest is not acceptable
+    [ -f "$MANIFEST" ] || return 0        # no manifest: nothing to remove
     [ -r "$MANIFEST" ] || return 1
     [ "$(head -n 1 "$MANIFEST")" = '# kyocera-gdi-mfp manifest v3' ] || return 1
+
     bad=0
+    queues=""
     exec 3<"$MANIFEST"
-    read -r header <&3
-    while IFS= read -r line <&3; do
-        [ -n "$line" ] || continue
-        case "$line" in
-            'queue'*)
+    read -r header <&3                    # consume the header line
+    while IFS= read -r line <&3 || [ -n "$line" ]; do
+        [ -n "$line" ] || continue        # skip empty lines
+        type="$(printf '%s' "$line" | cut -f1)"
+        case "$type" in
+            queue)
+                # queue must have exactly 2 fields: "queue\tNAME"
                 nfields="$(printf '%s\n' "$line" | awk -F'\t' '{print NF}')"
                 [ "$nfields" = 2 ] || bad=1
                 name="$(printf '%s\n' "$line" | cut -f2)"
                 [ -n "$name" ] || bad=1
                 printf '%s\n' "$name" | grep -qE "$QUEUE_NAME_RE" || bad=1
+                if [ "$bad" = 0 ]; then
+                    queues="${queues}${name}
+"
+                fi
+                ;;
+            backup|dll|dir)
+                # 2 fields: "type\tVALUE"
+                nfields="$(printf '%s\n' "$line" | awk -F'\t' '{print NF}')"
+                [ "$nfields" = 2 ] || bad=1
+                ;;
+            file|link)
+                # 3 fields: "type\tPATH\tVALUE"
+                nfields="$(printf '%s\n' "$line" | awk -F'\t' '{print NF}')"
+                [ "$nfields" = 3 ] || bad=1
+                ;;
+            replaced)
+                # 5 fields: "replaced\tPATH\tBNAME\tBID\tIID"
+                nfields="$(printf '%s\n' "$line" | awk -F'\t' '{print NF}')"
+                [ "$nfields" = 5 ] || bad=1
+                ;;
+            *)
+                # Unknown record type - fail closed.
+                bad=1
                 ;;
         esac
         [ "$bad" = 0 ] || break
     done
     exec 3<&-
     [ "$bad" = 0 ] || return 1
+    printf '%s' "$queues"
     return 0
-}
-
-collect_queues() {
-    # Emit queue names from valid queue records only.
-    [ -f "$MANIFEST" ] || return 0
-    awk -F'\t' '$1 == "queue" { print $2 }' "$MANIFEST"
 }
 
 case "$1" in
     remove)
-        # Remove only queues the installer recorded as its own.  If the
-        # manifest is missing, unreadable, damaged, or CUPS is unavailable,
-        # nothing is removed: an unowned queue is always kept.
-        if validate_manifest && command -v lpadmin >/dev/null 2>&1 \
+        # Remove only queues recorded in a fully valid manifest.  If the
+        # manifest is missing, unreadable, a symlink, damaged, or CUPS is
+        # unavailable, nothing is removed: an unowned queue is always kept.
+        if command -v lpadmin >/dev/null 2>&1 \
            && command -v lpstat >/dev/null 2>&1; then
-            collect_queues | while IFS= read -r q; do
+            qlist="$(validated_queues)" || qlist=""
+            printf '%s\n' "$qlist" | while IFS= read -r q; do
                 [ -n "$q" ] || continue
                 if lpstat -p "$q" >/dev/null 2>&1; then
                     lpadmin -x "$q" >/dev/null 2>&1 || true

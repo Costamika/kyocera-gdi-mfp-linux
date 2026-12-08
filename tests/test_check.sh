@@ -84,7 +84,11 @@ cat >"$bin/lpinfo" <<'EOF'
 #!/bin/bash
 cat "${LPINFO_DEVICES:-/dev/null}"
 EOF
-chmod +x "$bin/curl" "$bin/lpstat" "$bin/lpadmin" "$bin/lpinfo"
+cat >"$bin/gs" <<'EOF'
+#!/bin/bash
+exit 0
+EOF
+chmod +x "$bin/curl" "$bin/gs" "$bin/lpstat" "$bin/lpadmin" "$bin/lpinfo"
 
 armbin="$tmp/armbin"; mkdir -p "$armbin"
 cat >"$armbin/uname" <<'EOF'
@@ -145,6 +149,29 @@ STAGE_ROOT="$stage" PATH="$CHECKPATH" "$BASH_BIN" "$repo/install.sh" --check \
 grep -q 'missing command' "$tmp/out.log" || fail "C2: no missing-command error: $(cat "$tmp/out.log")"
 grep -q 'RESULT: NOT READY' "$tmp/out.log" || fail "C2: no NOT READY result: $(cat "$tmp/out.log")"
 echo "ok C2: missing dependency -> non-zero exit"
+
+# =========================================================================
+# C2-gs: Missing gs (Ghostscript) -> NOT READY with non-zero exit.
+# =========================================================================
+stage="$tmp/stage-missing-gs"
+mkdir -p "$stage/etc/sane.d"
+# CHECKPATH has bash, sed, head, cat, uname but not gs, so gs is reported
+# missing while the other pre-loop commands are present.
+CHECKPATH="$tmp/checkpath-gs"; mkdir -p "$CHECKPATH"
+for cmd in bash sed head cat uname; do
+    ln -s "$(command -v "$cmd")" "$CHECKPATH/$cmd"
+done
+BASH_BIN="$(command -v bash)"
+set +e
+DEVICE_URI='usb://Kyocera/FS-1120MFP?serial=TEST' \
+STAGE_ROOT="$stage" PATH="$CHECKPATH" "$BASH_BIN" "$repo/install.sh" --check \
+    >"$tmp/out.log" 2>&1
+rc=$?
+set -e
+[ "$rc" != 0 ] || fail "C2-gs: --check accepted missing gs"
+grep -q 'missing command: gs' "$tmp/out.log" || fail "C2-gs: no missing-gs error: $(cat "$tmp/out.log")"
+grep -q 'RESULT: NOT READY' "$tmp/out.log" || fail "C2-gs: no NOT READY result: $(cat "$tmp/out.log")"
+echo "ok C2-gs: missing gs -> NOT READY with non-zero exit"
 
 # =========================================================================
 # C3: Exit codes - 0 for ready, 1 for not ready.

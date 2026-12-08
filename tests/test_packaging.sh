@@ -286,6 +286,67 @@ grep -qx Kyocera_Office "$c/queues" || fail "P13: foreign queue removed with mix
 [ ! -s "$c/log" ] || fail "P13: CUPS changed with mixed records: $(cat "$c/log")"
 echo "ok P13: mixed valid/invalid queue records removes nothing (fail-closed)"
 
+# P14: prerm with valid queue + unknown record type removes nothing.
+r="$(mkroot p14)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'queue	Kyocera_FS-1120MFP' \
+    $'unknown-type\tsomething' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p14"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP Kyocera_Office >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed with unknown record type: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P14: queue removed with unknown record type"
+grep -qx Kyocera_Office "$c/queues" || fail "P14: foreign queue removed with unknown record type"
+[ ! -s "$c/log" ] || fail "P14: CUPS changed with unknown record type: $(cat "$c/log")"
+echo "ok P14: unknown record type removes nothing (fail-closed)"
+
+# P15: prerm with queue in last line without LF containing invalid name removes nothing.
+r="$(mkroot p15)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+printf 'queue\t../../../etc/passwd' >>"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p15"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP Kyocera_Office >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed with no-LF last line: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P15: queue removed with invalid no-LF last line"
+grep -qx Kyocera_Office "$c/queues" || fail "P15: foreign queue removed with invalid no-LF last line"
+[ ! -s "$c/log" ] || fail "P15: CUPS changed with invalid no-LF last line: $(cat "$c/log")"
+echo "ok P15: invalid queue name in last line without LF removes nothing"
+
+# P16: prerm with malformed record of known type removes nothing.
+r="$(mkroot p16)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'queue	Kyocera_FS-1120MFP' \
+    $'file\t/usr/lib/cups/filter/rastertokpsl' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p16"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP Kyocera_Office >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed with malformed known-type record: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P16: queue removed with malformed known-type record"
+grep -qx Kyocera_Office "$c/queues" || fail "P16: foreign queue removed with malformed known-type record"
+[ ! -s "$c/log" ] || fail "P16: CUPS changed with malformed known-type record: $(cat "$c/log")"
+echo "ok P16: malformed record of known type removes nothing (fail-closed)"
+
+# P17: prerm with manifest that is a symlink removes nothing.
+r="$(mkroot p17)"
+ln -s /tmp/nonexistent-manifest-target "$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p17"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP Kyocera_Office >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed with symlink manifest: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P17: queue removed with symlink manifest"
+grep -qx Kyocera_Office "$c/queues" || fail "P17: foreign queue removed with symlink manifest"
+[ ! -s "$c/log" ] || fail "P17: CUPS changed with symlink manifest: $(cat "$c/log")"
+echo "ok P17: symlink manifest removes nothing (fail-closed)"
+
 # =========================================================================
 # postrm tests
 # =========================================================================
