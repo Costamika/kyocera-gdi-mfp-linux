@@ -88,15 +88,52 @@ set -e
 # never on upgrade/deconfigure, so an upgrade never breaks a working queue.
 
 MANIFEST="/var/lib/kyocera-gdi-mfp/manifest"
+QUEUE_NAME_RE='^Kyocera_[A-Za-z0-9_.-]+$'
+
+# Fail-closed manifest validation: any problem means no queues are removed.
+# The manifest must have the v3 header and every queue record must be exactly
+# "queue\tNAME" with a well-formed queue name (compatible with install.sh's
+# manifest_validate()).  No partial removal: on any error the script exits
+# without touching any queue.
+validate_manifest() {
+    [ -f "$MANIFEST" ] || return 0
+    [ -r "$MANIFEST" ] || return 1
+    [ "$(head -n 1 "$MANIFEST")" = '# kyocera-gdi-mfp manifest v3' ] || return 1
+    bad=0
+    exec 3<"$MANIFEST"
+    read -r header <&3
+    while IFS= read -r line <&3; do
+        [ -n "$line" ] || continue
+        case "$line" in
+            'queue'*)
+                nfields="$(printf '%s\n' "$line" | awk -F'\t' '{print NF}')"
+                [ "$nfields" = 2 ] || bad=1
+                name="$(printf '%s\n' "$line" | cut -f2)"
+                [ -n "$name" ] || bad=1
+                printf '%s\n' "$name" | grep -qE "$QUEUE_NAME_RE" || bad=1
+                ;;
+        esac
+        [ "$bad" = 0 ] || break
+    done
+    exec 3<&-
+    [ "$bad" = 0 ] || return 1
+    return 0
+}
+
+collect_queues() {
+    # Emit queue names from valid queue records only.
+    [ -f "$MANIFEST" ] || return 0
+    awk -F'\t' '$1 == "queue" { print $2 }' "$MANIFEST"
+}
 
 case "$1" in
     remove)
         # Remove only queues the installer recorded as its own.  If the
-        # manifest is missing or unreadable, or CUPS is not available, nothing
-        # is removed: an unowned queue is always kept.
-        if [ -f "$MANIFEST" ] && command -v lpadmin >/dev/null 2>&1 \
+        # manifest is missing, unreadable, damaged, or CUPS is unavailable,
+        # nothing is removed: an unowned queue is always kept.
+        if validate_manifest && command -v lpadmin >/dev/null 2>&1 \
            && command -v lpstat >/dev/null 2>&1; then
-            awk -F'\t' '$1 == "queue" { print $2 }' "$MANIFEST" | while IFS= read -r q; do
+            collect_queues | while IFS= read -r q; do
                 [ -n "$q" ] || continue
                 if lpstat -p "$q" >/dev/null 2>&1; then
                     lpadmin -x "$q" >/dev/null 2>&1 || true

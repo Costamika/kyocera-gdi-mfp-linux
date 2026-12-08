@@ -214,6 +214,78 @@ sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
     fail "prerm remove failed without lpadmin: $(cat "$tmp/out.log")"
 echo "ok P8: prerm tolerates missing CUPS tools"
 
+# P9: prerm with missing manifest v3 header removes nothing.
+r="$(mkroot p9)"
+printf '%s\n' '# not a v3 header' \
+    $'queue	Kyocera_FS-1120MFP' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p9"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed with bad header: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P9: queue removed with missing v3 header"
+[ ! -s "$c/log" ] || fail "P9: CUPS changed with bad header: $(cat "$c/log")"
+echo "ok P9: missing manifest v3 header removes nothing"
+
+# P10: prerm with wrong manifest header removes nothing.
+r="$(mkroot p10)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v2' \
+    $'queue	Kyocera_FS-1120MFP' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p10"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed with wrong header: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P10: queue removed with wrong header"
+[ ! -s "$c/log" ] || fail "P10: CUPS changed with wrong header: $(cat "$c/log")"
+echo "ok P10: wrong manifest header removes nothing"
+
+# P11: prerm with invalid queue name removes nothing.
+r="$(mkroot p11)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'queue	../../../etc/passwd' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p11"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed with invalid queue name: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P11: queue removed with invalid queue name"
+[ ! -s "$c/log" ] || fail "P11: CUPS changed with invalid queue name: $(cat "$c/log")"
+echo "ok P11: invalid queue name removes nothing"
+
+# P12: prerm with queue record with extra fields removes nothing.
+r="$(mkroot p12)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'queue	Kyocera_FS-1120MFP\textra-field' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p12"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed with extra fields: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P12: queue removed with extra fields"
+[ ! -s "$c/log" ] || fail "P12: CUPS changed with extra fields: $(cat "$c/log")"
+echo "ok P12: queue record with extra fields removes nothing"
+
+# P13: prerm with mixed valid/invalid queue records removes nothing (fail-closed).
+r="$(mkroot p13)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'queue	Kyocera_FS-1120MFP' \
+    $'queue	../../../etc/passwd' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p13"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP Kyocera_Office >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed with mixed records: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P13: valid queue removed with mixed records"
+grep -qx Kyocera_Office "$c/queues" || fail "P13: foreign queue removed with mixed records"
+[ ! -s "$c/log" ] || fail "P13: CUPS changed with mixed records: $(cat "$c/log")"
+echo "ok P13: mixed valid/invalid queue records removes nothing (fail-closed)"
+
 # =========================================================================
 # postrm tests
 # =========================================================================

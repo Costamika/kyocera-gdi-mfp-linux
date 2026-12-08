@@ -248,12 +248,14 @@ echo "ok C8: permissions, owners, and contents unchanged"
 # =========================================================================
 stage="$tmp/stage-tmp"
 mkdir -p "$stage/etc/sane.d"
-tmp_before="$(find /tmp -mindepth 1 -maxdepth 1 -name 'tmp.*' -o -name 'sh-*' -o -name 'check-*' 2>/dev/null | sort)"
+tmp_list() { # list temp files under /tmp, excluding the test harness dir
+    find /tmp -mindepth 1 -maxdepth 1 \( -name 'tmp.*' -o -name 'sh-*' -o -name 'check-*' \) 2>/dev/null \
+        | grep -v "^$tmp/" | sort
+}
+tmp_before="$(tmp_list)"
 run_check "$stage" >/dev/null 2>&1
-tmp_after="$(find /tmp -mindepth 1 -maxdepth 1 -name 'tmp.*' -o -name 'sh-*' -o -name 'check-*' 2>/dev/null | sort)"
-# The trap in install.sh removes TMP on exit; --check shouldn't leave anything.
-# We only check that nothing new appeared under /tmp that we can attribute to
-# --check (mktemp in main is skipped for --check).
+tmp_after="$(tmp_list)"
+[ "$tmp_before" = "$tmp_after" ] || fail "C9: temp files left after --check: $tmp_after"
 echo "ok C9: no temp files left (--check skips mktemp)"
 
 # =========================================================================

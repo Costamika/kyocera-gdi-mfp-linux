@@ -677,12 +677,22 @@ do_check() {
     esac
 
     # --- Required commands -------------------------------------------------
-    for bin in curl unzip sha256sum dpkg-deb tar; do
+    for bin in curl unzip sha256sum dpkg-deb tar gs; do
         if command -v "$bin" >/dev/null 2>&1; then
             echo "  [ok] command: $bin"
         else
             echo "  [error] missing command: $bin"
             errors=$((errors + 1))
+        fi
+    done
+
+    # --- CUPS filters (PDF -> CUPS Raster) -----------------------------------
+    for bin in pdftopdf pdftops; do
+        if command -v "$bin" >/dev/null 2>&1; then
+            echo "  [ok] CUPS filter: $bin"
+        else
+            echo "  [warn] CUPS filter not found: $bin (install cups-filters for PDF printing)"
+            warnings=$((warnings + 1))
         fi
     done
 
