@@ -9,7 +9,7 @@
 # in those locations.
 
 # =========================================================================
-# P0 Safety gate - BEFORE mktemp, trap, dpkg, or any filesystem change.
+# P0 Safety gate - read-only, before mktemp, trap, or any filesystem change.
 # Requires ALL of:
 #   - KILCODE_LIFECYCLE_ISOLATED=1 (explicit opt-in from CI job)
 #   - Container environment indicators (/.dockerenv or /proc/1/cgroup)
@@ -36,89 +36,14 @@ fi
 
 set -euo pipefail
 
-repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/.."
-tmp="$(mktemp -d)"
-trap 'cleanup' EXIT
-
 fail() { echo "FAIL: $1" >&2; exit 1; }
 ok() { echo "ok: $1"; }
 
-# --------------------------------------------------------------------------
-# PACKAGE_TOUCHED_BY_TEST: set to 1 immediately before the first dpkg -i
-# (only after preflight confirms the package is absent). cleanup() uses this
-# to decide whether to purge. Never purge a package that existed before the test.
-# --------------------------------------------------------------------------
-PACKAGE_TOUCHED_BY_TEST=0
-
-# --------------------------------------------------------------------------
-# Track paths created by this test run for safe cleanup.
-# Only tracked paths are removed; pre-existing system data is never touched.
-# --------------------------------------------------------------------------
-TEST_FILES=()
-TEST_DIRS=()
-
-track_file() { TEST_FILES+=("$1"); }
-track_dir() { TEST_DIRS+=("$1"); }
-
-# --------------------------------------------------------------------------
-# Safe create: fail if the object already exists. Uses noclobber for files.
-# Registers the path only after successful creation.
-# --------------------------------------------------------------------------
-create_file() { # path content
-    local path="$1" content="$2"
-    if [ -e "$path" ] || [ -L "$path" ]; then
-        fail "refusing to overwrite existing object: $path"
-    fi
-    mkdir -p "$(dirname -- "$path")"
-    set -o noclobber
-    printf '%s\n' "$content" >"$path" 2>/dev/null ||
-        { set +o noclobber; fail "failed to create (noclobber): $path"; }
-    set +o noclobber
-    track_file "$path"
-}
-
-create_dir() { # path
-    local path="$1"
-    if [ -e "$path" ] || [ -L "$path" ]; then
-        fail "refusing to overwrite existing object: $path"
-    fi
-    mkdir -p -- "$path"
-    track_dir "$path"
-}
-
-# --------------------------------------------------------------------------
-# Overwrite-safe create: creates if absent, overwrites if it is a test
-# artifact from an earlier test in this run. Preflight confirmed absence at
-# run start, so any existing object here is one we created earlier.
-# --------------------------------------------------------------------------
-create_or_overwrite_file() { # path content
-    local path="$1" content="$2"
-    mkdir -p "$(dirname -- "$path")"
-    if [ -e "$path" ] || [ -L "$path" ]; then
-        # Test artifact from earlier in this run - safe to overwrite.
-        printf '%s\n' "$content" >"$path"
-    else
-        set -o noclobber
-        printf '%s\n' "$content" >"$path" 2>/dev/null ||
-            { set +o noclobber; fail "failed to create: $path"; }
-        set +o noclobber
-    fi
-    track_file "$path"
-}
-
-create_or_overwrite_dir() { # path
-    local path="$1"
-    if [ -e "$path" ] && [ ! -d "$path" ]; then
-        fail "refusing to overwrite non-directory object: $path"
-    fi
-    mkdir -p -- "$path"
-    track_dir "$path"
-}
-
-# --------------------------------------------------------------------------
-# Preflight: refuse to run if the package is installed or if any target
-# path already exists. Runs before any dpkg, cat >, echo >, or mkdir.
-# --------------------------------------------------------------------------
+# =========================================================================
+# P1 Read-only preflight - runs BEFORE mktemp, trap, or any system change.
+# Only read-only checks: dpkg -s (query) and [ -e path ] (existence).
+# No mktemp, no trap, no dpkg -i/purge, no cat >, no mkdir.
+# =========================================================================
 preflight() {
     # Package must not be installed and not in an intermediate dpkg state.
     if dpkg -s kyocera-gdi-mfp >/dev/null 2>&1; then
@@ -137,10 +62,10 @@ preflight() {
         /usr/local/kyocera/scanner/page.bin
         /usr/local/kyocera/scanner/settings.ini
         /usr/local/kyocera/other-package/data.txt
-        /usr/local/kyocera/scanner/deep/nested/page_001.bin
         /usr/local/kyocera/scanner/page_001.bin
         /usr/local/kyocera/scanner/page_002.bin
         /usr/local/kyocera/scanner/page_003.bin
+        /usr/local/kyocera/scanner/deep/nested/page_003.bin
         /usr/local/kyocera/other-app/data.txt
     )
     local p
@@ -166,6 +91,119 @@ preflight() {
     done
 
     ok "preflight: package absent, all target paths free"
+}
+
+preflight
+
+# --------------------------------------------------------------------------
+# Only after successful preflight: create temp dir and trap.
+# --------------------------------------------------------------------------
+repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/.."
+tmp="$(mktemp -d)"
+trap 'cleanup' EXIT
+
+# --------------------------------------------------------------------------
+# PACKAGE_TOUCHED_BY_TEST: set to 1 immediately before the first dpkg -i
+# (only after preflight confirms the package is absent). cleanup() uses this
+# to decide whether to purge. Never purge a package that existed before the test.
+# --------------------------------------------------------------------------
+PACKAGE_TOUCHED_BY_TEST=0
+
+# --------------------------------------------------------------------------
+# Track paths created by this test run for safe cleanup.
+# Only tracked paths are removed; pre-existing system data is never touched.
+# --------------------------------------------------------------------------
+TEST_FILES=()
+TEST_DIRS=()
+
+track_file() { TEST_FILES+=("$1"); }
+track_dir() { TEST_DIRS+=("$1"); }
+
+# --------------------------------------------------------------------------
+# Ownership checks: a path belongs to this test run only if it was registered
+# via track_file()/track_dir() after successful creation.
+# --------------------------------------------------------------------------
+is_tracked_file() { # path -> 0 if registered
+    local path="$1" f
+    for f in "${TEST_FILES[@]}"; do
+        [ "$f" = "$path" ] && return 0
+    done
+    return 1
+}
+
+is_tracked_dir() { # path -> 0 if registered
+    local path="$1" d
+    for d in "${TEST_DIRS[@]}"; do
+        [ "$d" = "$path" ] && return 0
+    done
+    return 1
+}
+
+# --------------------------------------------------------------------------
+# Safe file creation: refuse if object exists (unless it is a tracked test
+# artifact from earlier in this run). Reject symlinks. Use noclobber.
+# Register only after successful creation.
+# --------------------------------------------------------------------------
+create_file() { # path content
+    local path="$1" content="$2"
+    if [ -L "$path" ]; then
+        fail "refusing to follow symlink: $path"
+    fi
+    if [ -e "$path" ]; then
+        is_tracked_file "$path" || fail "refusing to overwrite unregistered object: $path"
+    fi
+    mkdir -p "$(dirname -- "$path")"
+    set -o noclobber
+    printf '%s\n' "$content" >"$path" 2>/dev/null ||
+        { set +o noclobber; fail "failed to create (noclobber): $path"; }
+    set +o noclobber
+    track_file "$path"
+}
+
+create_dir() { # path
+    local path="$1"
+    if [ -L "$path" ]; then
+        fail "refusing to follow symlink: $path"
+    fi
+    if [ -e "$path" ]; then
+        [ -d "$path" ] || fail "refusing to overwrite non-directory: $path"
+        is_tracked_dir "$path" || fail "refusing to overwrite unregistered directory: $path"
+    else
+        mkdir -p -- "$path"
+    fi
+    track_dir "$path"
+}
+
+# --------------------------------------------------------------------------
+# Overwrite-safe create for test artifacts recreated across tests (e.g.
+# setup_manifest/setup_user_data called from L2, L3, L4...). Overwrite only
+# if the exact path was previously registered by this test run.
+# --------------------------------------------------------------------------
+create_or_overwrite_file() { # path content
+    local path="$1" content="$2"
+    if [ -L "$path" ]; then
+        fail "refusing to follow symlink: $path"
+    fi
+    if [ -e "$path" ]; then
+        is_tracked_file "$path" || fail "refusing to overwrite unregistered object: $path"
+    fi
+    mkdir -p "$(dirname -- "$path")"
+    printf '%s\n' "$content" >"$path"
+    track_file "$path"
+}
+
+create_or_overwrite_dir() { # path
+    local path="$1"
+    if [ -L "$path" ]; then
+        fail "refusing to follow symlink: $path"
+    fi
+    if [ -e "$path" ]; then
+        [ -d "$path" ] || fail "refusing to overwrite non-directory: $path"
+        is_tracked_dir "$path" || fail "refusing to overwrite unregistered directory: $path"
+    else
+        mkdir -p -- "$path"
+    fi
+    track_dir "$path"
 }
 
 # --------------------------------------------------------------------------
@@ -214,23 +252,42 @@ export LPINFO="$stubdir/lpinfo"
 # Build two .deb versions from different git commits for real upgrade testing.
 # --------------------------------------------------------------------------
 build_debs() {
-    # Build v1 from the previous commit (93b7549) - real prior version
+    # Build v1 from the previous commit (93b7549) - real prior version.
+    # Old build-deb.sh supports only ./build-deb.sh [version] (no output_dir)
+    # and writes to $ROOT/dist/<pkg>_<version>_<arch>.deb.
     mkdir -p "$tmp/v1-src"
     track_dir "$tmp/v1-src"
     git -C "$repo" archive 93b7549 | tar -x -C "$tmp/v1-src"
-    bash "$tmp/v1-src/packaging/build-deb.sh" 0.1.0-1 "$tmp/debs" >"$tmp/build-v1.log" 2>&1 ||
+    bash "$tmp/v1-src/packaging/build-deb.sh" 0.1.0-1 >"$tmp/build-v1.log" 2>&1 ||
         fail "build v1 failed: $(cat "$tmp/build-v1.log")"
 
-    # Build v2 from current commit
+    local arch
+    arch="$(dpkg --print-architecture)"
+    local v1_deb="$tmp/v1-src/dist/kyocera-gdi-mfp_0.1.0-1_${arch}.deb"
+    [ -f "$v1_deb" ] || fail "v1 deb not found at expected path: $v1_deb"
+
+    # Build v2 from current commit with output_dir support
     mkdir -p "$tmp/debs"
     track_dir "$tmp/debs"
     bash "$repo/packaging/build-deb.sh" 0.1.0-2 "$tmp/debs" >"$tmp/build-v2.log" 2>&1 ||
         fail "build v2 failed: $(cat "$tmp/build-v2.log")"
 
-    DEB_V1="$tmp/debs/kyocera-gdi-mfp_0.1.0-1_amd64.deb"
-    DEB_V2="$tmp/debs/kyocera-gdi-mfp_0.1.0-2_amd64.deb"
-    [ -f "$DEB_V1" ] || fail "v1 deb not found: $DEB_V1"
+    DEB_V1="$tmp/debs/kyocera-gdi-mfp_0.1.0-1_${arch}.deb"
+    DEB_V2="$tmp/debs/kyocera-gdi-mfp_0.1.0-2_${arch}.deb"
+
+    # Safely copy v1 deb into the debs directory
+    cp "$v1_deb" "$DEB_V1"
+    track_file "$DEB_V1"
+
     [ -f "$DEB_V2" ] || fail "v2 deb not found: $DEB_V2"
+    track_file "$DEB_V2"
+
+    # Verify both debs and their versions
+    dpkg-deb --info "$DEB_V1" | grep -q 'Version: 0.1.0-1' ||
+        fail "v1 deb has wrong version: $(dpkg-deb --info "$DEB_V1" | grep '^ Version:')"
+    dpkg-deb --info "$DEB_V2" | grep -q 'Version: 0.1.0-2' ||
+        fail "v2 deb has wrong version: $(dpkg-deb --info "$DEB_V2" | grep '^ Version:')"
+
     ok "built v1 (from 93b7549) and v2 (from current) .deb packages"
 }
 
@@ -284,7 +341,7 @@ run_uninstall() {
 
 # --------------------------------------------------------------------------
 # Setup: create manifest with test entries.
-# Creates or overwrites (test artifacts from earlier in this run are safe).
+# Creates or overwrites only tracked test artifacts.
 # --------------------------------------------------------------------------
 setup_manifest() {
     local manifest_dir="/var/lib/kyocera-gdi-mfp"
@@ -304,7 +361,7 @@ MANIFEST
     track_file "$manifest"
 
     # Create backup file referenced by replaced record
-    local backup_dir="$manifest_dir/backup-20260101-000000000"
+    local backup_dir="$manifest_dir/backup-20260101-000000-000000000"
     create_or_overwrite_dir "$backup_dir"
     create_or_overwrite_file "$backup_dir/b0001" "backup-data"
 }
@@ -575,9 +632,14 @@ MANIFEST
     echo "user-scan-page-1" >"$scanner_dir/page.bin"
     track_file "$scanner_dir/page.bin"
 
-    # Record original checksum
+    # Record original checksum BEFORE modification - used to verify fixture
+    # integrity and that user modification is preserved across conflict handling.
     local file_before
     file_before="$(sha256sum "$filter_dir/rastertokpsl")"
+    local expected_hash
+    expected_hash="$(printf 'original-raster-content' | sha256sum | cut -d' ' -f1)"
+    [ "$(echo "$file_before" | cut -d' ' -f1)" = "$expected_hash" ] ||
+        fail "L6: fixture did not contain expected original content before modification"
 
     # Modify the fixture to simulate user change
     echo "user-modified-content" >"$filter_dir/rastertokpsl"
@@ -593,7 +655,7 @@ MANIFEST
 
     # User modification should be preserved (left in place, copied to conflicts)
     [ -f "$filter_dir/rastertokpsl" ] || fail "L6: modified file removed by uninstall"
-    [ "$(sha256sum "$filter_dir/rastertokpsl")" = "$(printf 'user-modified-content' | sha256sum | cut -d' ' -f1)" ] ||
+    [ "$(sha256sum "$filter_dir/rastertokpsl" | cut -d' ' -f1)" = "$(printf 'user-modified-content' | sha256sum | cut -d' ' -f1)" ] ||
         fail "L6: modified file content changed by uninstall"
 
     # Check manifest still exists (not fully removed due to conflict)
@@ -815,8 +877,13 @@ EOF
 }
 
 # =========================================================================
-# L12: Pre-existing fixtures refusal - preflight must not modify existing data
+# L12: Pre-existing fixtures refusal - new process refuses at preflight
 # =========================================================================
+# L12 creates pre-existing fixtures, then runs a NEW instance of this script.
+# The new instance passes the safety gate (CI context is present) but must
+# refuse at preflight because the fixtures already exist. This validates that
+# preflight runs before any system change and that a new process does not
+# modify or delete pre-existing data.
 L12_preflight_refusal() {
     echo "=== L12: Preflight refusal with pre-existing fixtures ==="
 
@@ -838,47 +905,135 @@ L12_preflight_refusal() {
     kyocera_before="$(find /usr/local/kyocera -type f -exec sha256sum {} \; 2>/dev/null | sort || true)"
     lib_before="$(find /var/lib/kyocera-gdi-mfp -type f -exec sha256sum {} \; 2>/dev/null | sort || true)"
 
-    # Run preflight directly - it should refuse
+    # Ensure clean dpkg state: package must not be installed
+    dpkg --purge kyocera-gdi-mfp >/dev/null 2>&1 || true
+
+    # Run a NEW instance of this script with full isolation context.
+    # It passes safety gate (CI env + container) but must refuse at preflight
+    # due to the pre-existing fixtures above.
     set +e
-    preflight >"$tmp/preflight.log" 2>&1
+    KILCODE_LIFECYCLE_ISOLATED=1 \
+    GITHUB_ACTIONS=true \
+    GITHUB_WORKFLOW=tests \
+    bash "$repo/tests/test_lifecycle.sh" >"$tmp/l12-nested.log" 2>&1
     local rc=$?
     set -e
 
-    [ "$rc" != 0 ] || fail "L12: preflight did not refuse with pre-existing fixtures"
-    grep -q "already exists" "$tmp/preflight.log" ||
-        fail "L12: preflight refusal message not found: $(cat "$tmp/preflight.log")"
+    # Must refuse at preflight
+    [ "$rc" != 0 ] || fail "L12: nested script did not refuse with pre-existing fixtures"
+    grep -q "already exists" "$tmp/l12-nested.log" ||
+        fail "L12: preflight refusal message not found: $(cat "$tmp/l12-nested.log")"
 
     # Fixtures must be completely unchanged
     [ "$(sha256sum "$manifest")" = "$manifest_sha_before" ] ||
-        fail "L12: preflight modified pre-existing manifest"
+        fail "L12: nested run modified pre-existing manifest"
     [ "$(sha256sum "$page_bin")" = "$page_sha_before" ] ||
-        fail "L12: preflight modified pre-existing page.bin"
+        fail "L12: nested run modified pre-existing page.bin"
 
     # System directories unchanged
     local kyocera_after lib_after
     kyocera_after="$(find /usr/local/kyocera -type f -exec sha256sum {} \; 2>/dev/null | sort || true)"
     lib_after="$(find /var/lib/kyocera-gdi-mfp -type f -exec sha256sum {} \; 2>/dev/null | sort || true)"
-    [ "$kyocera_before" = "$kyocera_after" ] || fail "L12: /usr/local/kyocera modified by preflight"
-    [ "$lib_before" = "$lib_after" ] || fail "L12: /var/lib/kyocera-gdi-mfp modified by preflight"
+    [ "$kyocera_before" = "$kyocera_after" ] || fail "L12: /usr/local/kyocera modified by nested run"
+    [ "$lib_before" = "$lib_after" ] || fail "L12: /var/lib/kyocera-gdi-mfp modified by nested run"
 
-    # Clean up the pre-existing fixtures we created for this test
+    # Clean up only the fixtures L12 itself created
     rm -f "$manifest" "$page_bin" 2>/dev/null || true
     rmdir /var/lib/kyocera-gdi-mfp /usr/local/kyocera/scanner /usr/local/kyocera 2>/dev/null || true
 
-    ok "L12 passed: preflight refuses with pre-existing fixtures, data unchanged"
+    ok "L12 passed: nested script refuses at preflight, fixtures unchanged"
+}
+
+# =========================================================================
+# L13: Ownership helper negative tests
+# =========================================================================
+# Tests that create_or_overwrite_file() and create_or_overwrite_dir() refuse
+# to touch unregistered objects, symlinks, and installer-created paths.
+# Uses temp paths inside $tmp to avoid system path conflicts.
+L13_ownership_negative_tests() {
+    echo "=== L13: Ownership helper negative tests ==="
+
+    local negroot="$tmp/neg-root"
+    mkdir -p "$negroot"
+
+    # --- 1. Existing unregistered file ---
+    local unreg_file="$negroot/unregistered-file"
+    echo "pre-existing content" >"$unreg_file"
+    local unreg_sha_before="$(sha256sum "$unreg_file")"
+    set +e
+    create_or_overwrite_file "$unreg_file" "new content" >"$tmp/neg1.log" 2>&1
+    local rc1=$?
+    set -e
+    [ "$rc1" != 0 ] || fail "L13: create_or_overwrite_file accepted unregistered file"
+    [ "$(sha256sum "$unreg_file")" = "$unreg_sha_before" ] ||
+        fail "L13: create_or_overwrite_file modified unregistered file"
+
+    # --- 2. Symlink to file ---
+    local symlink_target="$negroot/symlink-target"
+    echo "target content" >"$symlink_target"
+    local symlink_file="$negroot/symlink-to-file"
+    ln -s "$symlink_target" "$symlink_file"
+    set +e
+    create_or_overwrite_file "$symlink_file" "new content" >"$tmp/neg2.log" 2>&1
+    local rc2=$?
+    set -e
+    [ "$rc2" != 0 ] || fail "L13: create_or_overwrite_file accepted symlink to file"
+    [ "$(cat "$symlink_target")" = "target content" ] ||
+        fail "L13: create_or_overwrite_file modified symlink target"
+
+    # --- 3. Existing unregistered directory ---
+    local unreg_dir="$negroot/unregistered-dir"
+    mkdir -p "$unreg_dir"
+    echo "dir content" >"$unreg_dir/inside.txt"
+    set +e
+    create_or_overwrite_dir "$unreg_dir" >"$tmp/neg3.log" 2>&1
+    local rc3=$?
+    set -e
+    [ "$rc3" != 0 ] || fail "L13: create_or_overwrite_dir accepted unregistered directory"
+    [ -f "$unreg_dir/inside.txt" ] || fail "L13: unregistered directory contents modified"
+
+    # --- 4. Symlink to directory ---
+    local symlink_dir_target="$negroot/symlink-dir-target"
+    mkdir -p "$symlink_dir_target"
+    echo "dir target content" >"$symlink_dir_target/inside.txt"
+    local symlink_dir="$negroot/symlink-to-dir"
+    ln -s "$symlink_dir_target" "$symlink_dir"
+    set +e
+    create_or_overwrite_dir "$symlink_dir" >"$tmp/neg4.log" 2>&1
+    local rc4=$?
+    set -e
+    [ "$rc4" != 0 ] || fail "L13: create_or_overwrite_dir accepted symlink to directory"
+    [ -f "$symlink_dir_target/inside.txt" ] ||
+        fail "L13: symlink to directory target was followed"
+
+    # --- 5. Registered file can be overwritten (positive control) ---
+    local reg_file="$negroot/registered-file"
+    echo "original" >"$reg_file"
+    track_file "$reg_file"
+    create_or_overwrite_file "$reg_file" "overwritten" ||
+        fail "L13: create_or_overwrite_file failed on registered file"
+    [ "$(cat "$reg_file")" = "overwritten" ] ||
+        fail "L13: registered file was not overwritten"
+
+    # --- 6. Registered dir can be reused (positive control) ---
+    local reg_dir="$negroot/registered-dir"
+    mkdir -p "$reg_dir"
+    track_dir "$reg_dir"
+    create_or_overwrite_dir "$reg_dir" ||
+        fail "L13: create_or_overwrite_dir failed on registered dir"
+    [ -d "$reg_dir" ] || fail "L13: registered dir was not kept"
+
+    ok "L13 passed: ownership helpers reject unregistered objects and symlinks"
 }
 
 # =========================================================================
 # Main
 # =========================================================================
 echo "========================================="
-echo " Debian .deb lifecycle tests (L1-L12)"
+echo " Debian .deb lifecycle tests (L1-L13)"
 echo "========================================="
 
-# Preflight: refuse if package installed or target paths already exist.
-# No system changes happen before this point.
-preflight
-
+# Preflight already ran above (before mktemp/trap). Now run the test scenarios.
 L1_clean_install
 L2_upgrade
 L3_remove
@@ -891,8 +1046,9 @@ L9_failure_handling
 L10_refusal_outside_isolation
 L11_safety_gate_guarantees
 L12_preflight_refusal
+L13_ownership_negative_tests
 
 echo
 echo "========================================="
-echo " ALL LIFECYCLE TESTS PASSED (L1-L12)"
+echo " ALL LIFECYCLE TESTS PASSED (L1-L13)"
 echo "========================================="
