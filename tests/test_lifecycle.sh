@@ -371,11 +371,14 @@ run_uninstall() {
 # --------------------------------------------------------------------------
 # Setup: create manifest with test entries.
 # Creates or overwrites only tracked test artifacts.
+# The manifest parent directory may already exist (created by installer)
+# and must NOT be registered as test-owned.
 # --------------------------------------------------------------------------
 setup_manifest() {
     local manifest_dir="/var/lib/kyocera-gdi-mfp"
     local manifest="$manifest_dir/manifest"
-    create_or_overwrite_dir "$manifest_dir"
+    # Accept existing parent dir (installer-created), register nothing.
+    mkdir_tracked "$manifest_dir"
 
     cat >"$manifest" <<'MANIFEST'
 # kyocera-gdi-mfp manifest v3
@@ -390,8 +393,8 @@ MANIFEST
     track_file "$manifest"
 
     # Create backup file referenced by replaced record
-    local backup_dir="$manifest_dir/backup-20260101-000000-000000000"
-    create_or_overwrite_dir "$backup_dir"
+    local backup_dir="$manifest_dir/backup-20260101-000000000"
+    mkdir_tracked "$backup_dir"
     create_or_overwrite_file "$backup_dir/b0001" "backup-data"
 }
 
@@ -400,11 +403,11 @@ MANIFEST
 # Only creates directories/files that the test itself owns.
 # --------------------------------------------------------------------------
 setup_user_data() {
-    create_or_overwrite_dir "/usr/local/kyocera/scanner"
+    mkdir_tracked "/usr/local/kyocera/scanner"
     create_or_overwrite_file "/usr/local/kyocera/scanner/page.bin" "user-scan-page-1"
     create_or_overwrite_file "/usr/local/kyocera/scanner/settings.ini" "user-settings"
 
-    create_or_overwrite_dir "/usr/local/kyocera/other-package"
+    mkdir_tracked "/usr/local/kyocera/other-package"
     create_or_overwrite_file "/usr/local/kyocera/other-package/data.txt" "other-package-data"
 
     # Foreign CUPS queues (not owned by installer)
@@ -626,11 +629,10 @@ L6_modified_files() {
     # Build manifest inside STAGE_ROOT
     local manifest_dir="$l6root/var/lib/kyocera-gdi-mfp"
     local manifest="$manifest_dir/manifest"
-    mkdir -p "$manifest_dir"
-    track_dir "$manifest_dir"
+    mkdir_tracked "$manifest_dir"
     cat >"$manifest" <<'MANIFEST'
 # kyocera-gdi-mfp manifest v3
-backup	backup-20260101-000000-000000000
+backup	backup-20260101-000000000
 dll	kyocera
 dir	/usr/local
 file	/usr/lib/cups/filter/rastertokpsl	?
@@ -642,22 +644,19 @@ MANIFEST
 
     # Create backup file referenced by replaced record
     local backup_dir="$manifest_dir/backup-20260101-000000000"
-    mkdir -p "$backup_dir"
-    track_dir "$backup_dir"
+    mkdir_tracked "$backup_dir"
     echo "backup-data" >"$backup_dir/b0001"
     track_file "$backup_dir/b0001"
 
     # Create rastertokpsl fixture inside STAGE_ROOT (not the real system file)
     local filter_dir="$l6root/usr/lib/cups/filter"
-    mkdir -p "$filter_dir"
-    track_dir "$filter_dir"
+    mkdir_tracked "$filter_dir"
     echo "original-raster-content" >"$filter_dir/rastertokpsl"
     track_file "$filter_dir/rastertokpsl"
 
     # Create user data inside STAGE_ROOT
     local scanner_dir="$l6root/usr/local/kyocera/scanner"
-    mkdir -p "$scanner_dir"
-    track_dir "$scanner_dir"
+    mkdir_tracked "$scanner_dir"
     echo "user-scan-page-1" >"$scanner_dir/page.bin"
     track_file "$scanner_dir/page.bin"
 
@@ -748,14 +747,12 @@ L8_scanner_user_data() {
     setup_manifest
 
     # Create various user data files (preflight already confirmed they are absent)
-    mkdir -p /usr/local/kyocera/scanner/deep/nested
-    track_dir /usr/local/kyocera/scanner/deep/nested
+    mkdir_tracked /usr/local/kyocera/scanner/deep/nested
     create_or_overwrite_file "/usr/local/kyocera/scanner/page_001.bin" "scan-data-1"
     create_or_overwrite_file "/usr/local/kyocera/scanner/page_002.bin" "scan-data-2"
     create_or_overwrite_file "/usr/local/kyocera/scanner/deep/nested/page_003.bin" "scan-data-3"
     create_or_overwrite_file "/usr/local/kyocera/scanner/settings.ini" "user-config"
-    mkdir -p /usr/local/kyocera/other-app
-    track_dir /usr/local/kyocera/other-app
+    mkdir_tracked /usr/local/kyocera/other-app
     create_or_overwrite_file "/usr/local/kyocera/other-app/data.txt" "other-app-data"
 
     # Record SHA256 checksums before purge
@@ -1104,7 +1101,38 @@ L14_nested_dir_cleanup() {
     # Verify all directories exist
     [ -d "$deep_dir" ] || fail "L14: deep directory does not exist"
 
-    ok "L14 passed: intermediate directories tracked, symlinks rejected"
+    # --- Cleanup verification: simulate cleanup on the temp structure ---
+    # Symlink and its target should both still exist (symlink was rejected, not followed).
+    [ -L "$symlink_path" ] || fail "L14: symlink should still exist"
+    [ -e "$symlink_path" ] || fail "L14: symlink target should not have been followed"
+
+    # Non-empty directories must NOT be removed (rmdir fails on non-empty dirs).
+    if rmdir "$deep_dir" 2>/dev/null; then
+        fail "L14: non-empty directory was removed by rmdir"
+    fi
+    [ -d "$deep_dir" ] || fail "L14: deep directory should still exist after failed rmdir"
+
+    # Remove the file first, then the dir should be removable.
+    rm -f "$deep_dir/file.txt"
+    rmdir "$deep_dir" 2>/dev/null || fail "L14: empty directory should be removable"
+    [ ! -d "$deep_dir" ] || fail "L14: deep directory should be gone after rmdir"
+
+    # Remove intermediate dirs in reverse order (they should now be empty).
+    rmdir "$nestroot/a/b/c" 2>/dev/null || fail "L14: intermediate dir c should be removable"
+    rmdir "$nestroot/a/b" 2>/dev/null || fail "L14: intermediate dir b should be removable"
+    rmdir "$nestroot/a" 2>/dev/null || fail "L14: intermediate dir a should be removable"
+    rmdir "$nestroot" 2>/dev/null || fail "L14: nestroot should be removable"
+    [ ! -d "$nestroot" ] || fail "L14: nestroot should be gone after cleanup"
+
+    # Pre-existing directory should still exist (not touched by test cleanup).
+    [ -d "$preexist_dir" ] || fail "L14: pre-existing directory should not be removed"
+    rmdir "$preexist_dir" 2>/dev/null || true
+
+    # Symlink component dir should still exist (symlink not followed).
+    [ -d "$symlink_comp" ] || fail "L14: symlink component dir should still exist"
+    rmdir "$symlink_comp" 2>/dev/null || true
+
+    ok "L14 passed: intermediate directories tracked, symlinks rejected, cleanup verified"
 }
 
 # =========================================================================
