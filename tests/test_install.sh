@@ -741,14 +741,14 @@ dd="$tmp/dirs"; mkdir -p "$dd/etc/sane.d" "$dd/usr/share/cups/model"
 run_install "$dd" || fail "install for directory test failed"
 grep -qxF $'dir\t/usr/share/cups/model/Kyocera' "$dd/var/lib/kyocera-gdi-mfp/manifest" || fail "created directory not recorded"
 grep -qxF $'dir\t/etc/sane.d' "$dd/var/lib/kyocera-gdi-mfp/manifest" && fail "pre-existing directory recorded"
-[ "$(stat -c %a "$dd/usr/local/kyocera/scanner")" = 1777 ] || fail "scanner directory mode is not 1777"
+[ "$(stat -c %a "$dd/usr/local/kyocera/scanner")" = 1770 ] || fail "scanner directory mode is not 1770"
 run_uninstall "$dd" || fail "directory uninstall failed"
 exists "$dd/usr/share/cups/model/Kyocera" && fail "created empty directory left behind"
 exists "$dd/usr/local/kyocera" && fail "created scanner parent left behind"
 [ -d "$dd/etc/sane.d" ] || fail "pre-existing directory removed"
 [ -d "$dd/usr/share/cups/model" ] || fail "pre-existing parent removed"
 
-# Every directory the installer creates gets its own mode: 1777 only on the
+# Every directory the installer creates gets its own mode: 1770 only on the
 # scanner scratch directory, 0755 on all parents.  Start from an empty tree.
 pm="$tmp/dir-modes"; mkdir -p "$pm"
 run_install "$pm" || fail "install for mode test failed"
@@ -756,7 +756,7 @@ for d in usr/share/cups/model/Kyocera usr/lib/cups/filter etc/sane.d etc/udev/ru
     usr/local usr/local/kyocera; do
     [ "$(stat -c %a "$pm/$d")" = 755 ] || fail "$d has mode $(stat -c %a "$pm/$d"), expected 755"
 done
-[ "$(stat -c %a "$pm/usr/local/kyocera/scanner")" = 1777 ] || fail "scanner directory mode not 1777"
+[ "$(stat -c %a "$pm/usr/local/kyocera/scanner")" = 1770 ] || fail "scanner directory mode not 1770"
 run_uninstall "$pm" || fail "uninstall after mode test failed"
 
 # A created directory that the user filled is kept, with a note.

@@ -1165,10 +1165,12 @@ main() {
             echo "warning: $ROOT/etc/sane.d/dll.conf not found; install sane-utils and re-run" >&2
         fi
 
-        ensure_dir 1777 "$SCANNER_DIR"
+        ensure_dir 1770 "$SCANNER_DIR"
+        chown root:lp "$SCANNER_DIR" 2>/dev/null || true
         # The vendor backend writes each scanned page under SCANNER_DIR and does
-        # not always delete it.  Purge leftovers daily.
-        printf 'd %s 1777 root root 1d\n' "$SCANNER_DIR" >"$TMP/kyocera-scanner.conf"
+        # not always delete it.  Purge leftovers daily.  Access is restricted to
+        # the lp group, matching the udev rule for the scanner device.
+        printf 'd %s 1770 root lp 1d\n' "$SCANNER_DIR" >"$TMP/kyocera-scanner.conf"
         ensure_dir 0755 "$ROOT/etc/tmpfiles.d"
         install_file "$TMP/kyocera-scanner.conf" "$ROOT/etc/tmpfiles.d/kyocera-scanner.conf" 0644
 

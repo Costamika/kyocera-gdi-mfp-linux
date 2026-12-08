@@ -365,7 +365,7 @@ pkg_status() {
 # Run installer uninstall in controlled environment.
 # --------------------------------------------------------------------------
 run_uninstall() {
-    STAGE_ROOT="$1" bash /usr/share/kyocera-gdi-mfp/install.sh --uninstall >"$tmp/uninstall.log" 2>&1
+    STAGE_ROOT="$1" bash "$repo/install.sh" --uninstall >"$tmp/uninstall.log" 2>&1
 }
 
 # --------------------------------------------------------------------------

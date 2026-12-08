@@ -254,7 +254,9 @@ else
 fi
 if [ -d /usr/local/kyocera/scanner ]; then
     perm="$(stat -c %a /usr/local/kyocera/scanner)"
-    [ "$perm" = 1777 ] && ok "scratch dir mode 1777" || warn "scratch dir mode is $perm (expected 1777)"
+    owner="$(stat -c %U:%G /usr/local/kyocera/scanner)"
+    [ "$perm" = 1770 ] && ok "scratch dir mode 1770" || warn "scratch dir mode is $perm (expected 1770)"
+    [ "$owner" = "root:lp" ] && ok "scratch dir owner root:lp" || warn "scratch dir owner is $owner (expected root:lp)"
 fi
 
 # --------------------------------------------------------------------------
