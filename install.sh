@@ -871,7 +871,7 @@ verify_backups() {
         if [ ! -e "$f" ] && [ ! -L "$f" ]; then
             die "backup of $a is missing ($f); nothing was removed"
         fi
-        if [ "$(object_id "$f")" != "$c" ]; then
+        if [ "$c" != "?" ] && [ "$(object_id "$f")" != "$c" ]; then
             die "backup of $a is damaged ($f does not match its record); nothing was removed"
         fi
     done < <(tail -n +2 "$MANIFEST")

@@ -393,7 +393,7 @@ MANIFEST
     track_file "$manifest"
 
     # Create backup file referenced by replaced record
-    local backup_dir="$manifest_dir/backup-20260101-000000000"
+    local backup_dir="$manifest_dir/backup-20260101-000000-000000000"
     mkdir_tracked "$backup_dir"
     create_or_overwrite_file "$backup_dir/b0001" "backup-data"
 }
@@ -632,7 +632,7 @@ L6_modified_files() {
     mkdir_tracked "$manifest_dir"
     cat >"$manifest" <<'MANIFEST'
 # kyocera-gdi-mfp manifest v3
-backup	backup-20260101-000000000
+backup	backup-20260101-000000-000000000
 dll	kyocera
 dir	/usr/local
 file	/usr/lib/cups/filter/rastertokpsl	?
@@ -643,7 +643,7 @@ MANIFEST
     track_file "$manifest"
 
     # Create backup file referenced by replaced record
-    local backup_dir="$manifest_dir/backup-20260101-000000000"
+    local backup_dir="$manifest_dir/backup-20260101-000000-000000000"
     mkdir_tracked "$backup_dir"
     echo "backup-data" >"$backup_dir/b0001"
     track_file "$backup_dir/b0001"
@@ -679,6 +679,14 @@ MANIFEST
     set -e
 
     # Expect exit code 3 (conflict) because the managed file was modified
+    if [ "$rc" != 3 ]; then
+        echo "L6: uninstall.log contents:" >&2
+        cat "$tmp/uninstall.log" >&2 || true
+        # Diagnostic trace to identify the exact failing command
+        echo "L6: bash -x diagnostic trace:" >&2
+        STAGE_ROOT="$l6root" bash -x "$repo/install.sh" --uninstall >"$tmp/uninstall-trace.log" 2>&1 || true
+        tail -30 "$tmp/uninstall-trace.log" >&2 || true
+    fi
     [ "$rc" = 3 ] || fail "L6: expected exit code 3 (conflict), got $rc"
 
     # User modification should be preserved (left in place, copied to conflicts)
