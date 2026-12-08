@@ -188,61 +188,80 @@ validated_queues() {
         fi
         [ -n "$line" ] || continue        # skip empty lines
 
+        # Exact field count check via awk.  awk counts trailing empty
+        # fields, so "a\tb\t" -> NF=3 and "a\tb\t\tc" -> NF=4.
+        nfields="$(printf '%s\n' "$line" | awk -F'\t' '{print NF}')"
         type="$(printf '%s' "$line" | cut -f1)"
-        a="$(printf '%s' "$line" | cut -f2)"
-        b="$(printf '%s' "$line" | cut -f3)"
-        c="$(printf '%s' "$line" | cut -f4)"
-        d="$(printf '%s' "$line" | cut -f5)"
 
         case "$type" in
             backup)
-                # backup\tBACKUP_NAME  (fields b, c, d must be empty)
-                [ -z "$b" ] && [ -z "$c" ] && [ -z "$d" ] || bad=1
-                printf '%s' "$a" | grep -qE \
+                # backup\tBACKUP_NAME  (exactly 2 fields)
+                [ "$nfields" = 2 ] || bad=1
+                [ "$bad" = 0 ] || continue
+                bname="$(printf '%s' "$line" | cut -f2)"
+                printf '%s' "$bname" | grep -qE \
                     '^backup-[0-9]{8}-[0-9]{6}-[0-9]{9}$' || bad=1
                 backup_count=$((backup_count + 1))
                 [ "$backup_count" -le 1 ] || bad=1
                 ;;
             dll)
-                # dll\tkyocera  (field b must be empty)
-                [ "$a" = kyocera ] && [ -z "$b" ] || bad=1
+                # dll\tkyocera  (exactly 2 fields)
+                [ "$nfields" = 2 ] || bad=1
+                [ "$bad" = 0 ] || continue
+                val="$(printf '%s' "$line" | cut -f2)"
+                [ "$val" = kyocera ] || bad=1
                 ;;
             dir)
-                # dir\tPATH  (field b must be empty, path must be managed)
-                [ -z "$b" ] || bad=1
-                is_managed_dir "$a" || bad=1
-                check_dup_path "$a" || bad=1
+                # dir\tPATH  (exactly 2 fields)
+                [ "$nfields" = 2 ] || bad=1
+                [ "$bad" = 0 ] || continue
+                path="$(printf '%s' "$line" | cut -f2)"
+                is_managed_dir "$path" || bad=1
+                check_dup_path "$path" || bad=1
                 ;;
             file)
-                # file\tPATH\tFINGERPRINT  (field c must be empty)
-                [ -z "$c" ] || bad=1
-                is_managed_file "$a" || bad=1
-                is_identity_ok "$b" || bad=1
-                check_dup_path "$a" || bad=1
+                # file\tPATH\tFINGERPRINT  (exactly 3 fields)
+                [ "$nfields" = 3 ] || bad=1
+                [ "$bad" = 0 ] || continue
+                path="$(printf '%s' "$line" | cut -f2)"
+                fp="$(printf '%s' "$line" | cut -f3)"
+                is_managed_file "$path" || bad=1
+                is_identity_ok "$fp" || bad=1
+                check_dup_path "$path" || bad=1
                 ;;
             link)
-                # link\tPATH\tTARGET  (field c must be empty)
-                [ -z "$c" ] || bad=1
-                is_managed_file "$a" || bad=1
-                is_link_target_ok "$b" || bad=1
-                check_dup_path "$a" || bad=1
+                # link\tPATH\tTARGET  (exactly 3 fields)
+                [ "$nfields" = 3 ] || bad=1
+                [ "$bad" = 0 ] || continue
+                path="$(printf '%s' "$line" | cut -f2)"
+                target="$(printf '%s' "$line" | cut -f3)"
+                is_managed_file "$path" || bad=1
+                is_link_target_ok "$target" || bad=1
+                check_dup_path "$path" || bad=1
                 ;;
             replaced)
                 # replaced\tPATH\tBACKUP_NAME\tFP1\tFP2  (exactly 5 fields)
-                [ -z "$(printf '%s' "$line" | cut -f6)" ] || bad=1
-                is_managed_file "$a" || bad=1
-                printf '%s' "$b" | grep -qE '^b[0-9]{4}$' || bad=1
-                is_identity_ok "$c" || bad=1
-                is_identity_ok "$d" || bad=1
-                check_dup_path "$a" || bad=1
-                check_dup_bname "$b" || bad=1
+                [ "$nfields" = 5 ] || bad=1
+                [ "$bad" = 0 ] || continue
+                path="$(printf '%s' "$line" | cut -f2)"
+                bname="$(printf '%s' "$line" | cut -f3)"
+                fp1="$(printf '%s' "$line" | cut -f4)"
+                fp2="$(printf '%s' "$line" | cut -f5)"
+                is_managed_file "$path" || bad=1
+                printf '%s' "$bname" | grep -qE '^b[0-9]{4}$' || bad=1
+                is_identity_ok "$fp1" || bad=1
+                is_identity_ok "$fp2" || bad=1
+                check_dup_path "$path" || bad=1
+                check_dup_bname "$bname" || bad=1
                 ;;
             queue)
-                # queue\tNAME  (field b must be empty)
-                [ -z "$b" ] || bad=1
-                printf '%s' "$a" | grep -qE \
+                # queue\tNAME  (exactly 2 fields)
+                [ "$nfields" = 2 ] || bad=1
+                [ "$bad" = 0 ] || continue
+                name="$(printf '%s' "$line" | cut -f2)"
+                printf '%s' "$name" | grep -qE \
                     '^Kyocera_[A-Za-z0-9_.-]+$' || bad=1
-                queues="${queues}${a}
+                queues="${queues}${name}
 "
                 ;;
             *)

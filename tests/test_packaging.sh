@@ -477,6 +477,132 @@ grep -qx Kyocera_Office "$c/queues" || fail "P25: foreign queue removed with two
 [ ! -s "$c/log" ] || fail "P25: CUPS changed with two backup records: $(cat "$c/log")"
 echo "ok P25: two backup records removes nothing (fail-closed)"
 
+# P26: prerm with queue record having extra empty fields removes nothing.
+r="$(mkroot p26)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'queue\tKyocera_FS-1120MFP\t\tunexpected' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p26"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP Kyocera_Office >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed with queue extra fields: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P26: queue removed with extra fields"
+grep -qx Kyocera_Office "$c/queues" || fail "P26: foreign queue removed with extra fields"
+[ ! -s "$c/log" ] || fail "P26: CUPS changed with extra fields: $(cat "$c/log")"
+echo "ok P26: queue with extra empty fields removes nothing (fail-closed)"
+
+# P27: prerm with dll record having extra field removes nothing.
+r="$(mkroot p27)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'dll\tkyocera\textra' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p27"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP Kyocera_Office >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed with dll extra field: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P27: queue removed with dll extra field"
+grep -qx Kyocera_Office "$c/queues" || fail "P27: foreign queue removed with dll extra field"
+[ ! -s "$c/log" ] || fail "P27: CUPS changed with dll extra field: $(cat "$c/log")"
+echo "ok P27: dll with extra field removes nothing (fail-closed)"
+
+# P28: prerm with dir record having trailing TAB removes nothing.
+r="$(mkroot p28)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'dir\t/usr/local\t' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p28"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP Kyocera_Office >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed with dir trailing tab: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P28: queue removed with dir trailing tab"
+grep -qx Kyocera_Office "$c/queues" || fail "P28: foreign queue removed with dir trailing tab"
+[ ! -s "$c/log" ] || fail "P28: CUPS changed with dir trailing tab: $(cat "$c/log")"
+echo "ok P28: dir with trailing TAB removes nothing (fail-closed)"
+
+# P29: prerm with file record having extra field removes nothing.
+r="$(mkroot p29)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'file\t/usr/lib/cups/filter/rastertokpsl\tdeadbeef\textra' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p29"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP Kyocera_Office >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed with file extra field: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P29: queue removed with file extra field"
+grep -qx Kyocera_Office "$c/queues" || fail "P29: foreign queue removed with file extra field"
+[ ! -s "$c/log" ] || fail "P29: CUPS changed with file extra field: $(cat "$c/log")"
+echo "ok P29: file with extra field removes nothing (fail-closed)"
+
+# P30: prerm with link record having extra empty field removes nothing.
+r="$(mkroot p30)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'link\t/usr/lib/cups/filter/rastertokpsl\ttarget\t' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p30"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP Kyocera_Office >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed with link extra empty field: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P30: queue removed with link extra field"
+grep -qx Kyocera_Office "$c/queues" || fail "P30: foreign queue removed with link extra field"
+[ ! -s "$c/log" ] || fail "P30: CUPS changed with link extra field: $(cat "$c/log")"
+echo "ok P30: link with extra empty field removes nothing (fail-closed)"
+
+# P31: prerm with replaced record having sixth field removes nothing.
+r="$(mkroot p31)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'replaced\t/usr/lib/cups/filter/rastertokpsl\tb0001\tdeadbeef\textra' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p31"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP Kyocera_Office >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed with replaced sixth field: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P31: queue removed with replaced sixth field"
+grep -qx Kyocera_Office "$c/queues" || fail "P31: foreign queue removed with replaced sixth field"
+[ ! -s "$c/log" ] || fail "P31: CUPS changed with replaced sixth field: $(cat "$c/log")"
+echo "ok P31: replaced with sixth field removes nothing (fail-closed)"
+
+# P32: prerm with backup record having additional fields removes nothing.
+r="$(mkroot p32)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'backup\tbackup-20260101-000000-000000000\textra\tfield' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p32"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP Kyocera_Office >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed with backup extra fields: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P32: queue removed with backup extra fields"
+grep -qx Kyocera_Office "$c/queues" || fail "P32: foreign queue removed with backup extra fields"
+[ ! -s "$c/log" ] || fail "P32: CUPS changed with backup extra fields: $(cat "$c/log")"
+echo "ok P32: backup with additional fields removes nothing (fail-closed)"
+
+# P33: prerm with valid records of every type removes only the queue.
+r="$(mkroot p33)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'backup\tbackup-20260101-000000-000000000' \
+    $'dll\tkyocera' \
+    $'dir\t/usr/local' \
+    $'file\t/usr/lib/cups/filter/rastertokpsl\t?' \
+    $'link\t/etc/sane.d/kyocera.conf\tvendor-binary' \
+    $'replaced\t/etc/udev/rules.d/60-kyocera-gdi-mfp.rules\tb0001\t?\t?' \
+    $'queue\tKyocera_FS-1120MFP' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p33"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed with valid records: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" && fail "P33: valid queue not removed"
+[ -s "$c/log" ] || fail "P33: expected lpadmin -x call for valid queue"
+grep -q -- '-x Kyocera_FS-1120MFP' "$c/log" || fail "P33: expected lpadmin -x for Kyocera_FS-1120MFP"
+echo "ok P33: valid records of every type pass validation"
+
 # =========================================================================
 # postrm tests
 # =========================================================================
