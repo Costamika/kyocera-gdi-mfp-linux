@@ -665,7 +665,7 @@ MANIFEST
     local file_before
     file_before="$(sha256sum "$filter_dir/rastertokpsl")"
     local expected_hash
-    expected_hash="$(printf 'original-raster-content' | sha256sum | cut -d' ' -f1)"
+    expected_hash="$(printf '%s\n' 'original-raster-content' | sha256sum | cut -d' ' -f1)"
     [ "$(echo "$file_before" | cut -d' ' -f1)" = "$expected_hash" ] ||
         fail "L6: fixture did not contain expected original content before modification"
 
@@ -683,7 +683,7 @@ MANIFEST
 
     # User modification should be preserved (left in place, copied to conflicts)
     [ -f "$filter_dir/rastertokpsl" ] || fail "L6: modified file removed by uninstall"
-    [ "$(sha256sum "$filter_dir/rastertokpsl" | cut -d' ' -f1)" = "$(printf 'user-modified-content' | sha256sum | cut -d' ' -f1)" ] ||
+    [ "$(sha256sum "$filter_dir/rastertokpsl" | cut -d' ' -f1)" = "$(printf '%s\n' 'user-modified-content' | sha256sum | cut -d' ' -f1)" ] ||
         fail "L6: modified file content changed by uninstall"
 
     # Check manifest still exists (not fully removed due to conflict)
