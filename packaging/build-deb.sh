@@ -286,7 +286,10 @@ case "$1" in
         # unavailable, nothing is removed: an unowned queue is always kept.
         if command -v lpadmin >/dev/null 2>&1 \
            && command -v lpstat >/dev/null 2>&1; then
-            qlist="$(validated_queues)" || qlist=""
+            qlist="$(validated_queues)" || {
+                echo "prerm: manifest validation failed; refusing to remove queues" >&2
+                exit 1
+            }
             printf '%s\n' "$qlist" | while IFS= read -r q; do
                 [ -n "$q" ] || continue
                 if lpstat -p "$q" >/dev/null 2>&1; then

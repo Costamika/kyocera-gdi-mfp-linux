@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Debian .deb lifecycle integration tests (L1-L9).
-# Runs in isolated CI container on ubuntu-24.04.
+# Runs ONLY in an isolated CI container (GitHub Actions container: ubuntu-24.04).
 # Uses real dpkg for install/remove/purge/upgrade.
 # CUPS tools are stubbed - no real queues are touched.
-# No host system modification: this script must only run in a disposable CI container.
+# Refuses to run outside an isolated environment.
 set -euo pipefail
 
 repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/.."
@@ -14,10 +14,14 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 ok() { echo "ok: $1"; }
 
 # --------------------------------------------------------------------------
-# Safety: refuse to run outside a disposable CI container.
+# P0 Safety: refuse to run outside an explicitly isolated environment.
+# Check happens BEFORE any system changes.
+# Required: KILCODE_LIFECYCLE_ISOLATED=1 (set by CI container job)
 # --------------------------------------------------------------------------
-if [ -f /etc/linuxmint/info ] 2>/dev/null || [ "${CI:-false}" != "true" ] && [ "${GITHUB_ACTIONS:-false}" != "true" ]; then
-    echo "WARN: lifecycle tests are designed for disposable CI containers only" >&2
+if [ "${KILCODE_LIFECYCLE_ISOLATED:-}" != "1" ]; then
+    echo "FAIL: lifecycle tests must only run in an isolated CI container" >&2
+    echo "  Set KILCODE_LIFECYCLE_ISOLATED=1 to enable" >&2
+    exit 1
 fi
 
 # --------------------------------------------------------------------------
@@ -60,11 +64,16 @@ export LPADMIN="$stubdir/lpadmin"
 export LPINFO="$stubdir/lpinfo"
 
 # --------------------------------------------------------------------------
-# Build two .deb versions for upgrade testing.
+# Build two .deb versions from different git commits for real upgrade testing.
 # --------------------------------------------------------------------------
 build_debs() {
-    bash "$repo/packaging/build-deb.sh" 0.1.0-1 "$tmp/debs" >"$tmp/build-v1.log" 2>&1 ||
+    # Build v1 from the previous commit (93b7549) - real prior version
+    mkdir -p "$tmp/v1-src"
+    git -C "$repo" archive 93b7549 | tar -x -C "$tmp/v1-src"
+    bash "$tmp/v1-src/packaging/build-deb.sh" 0.1.0-1 "$tmp/debs" >"$tmp/build-v1.log" 2>&1 ||
         fail "build v1 failed: $(cat "$tmp/build-v1.log")"
+
+    # Build v2 from current commit
     bash "$repo/packaging/build-deb.sh" 0.1.0-2 "$tmp/debs" >"$tmp/build-v2.log" 2>&1 ||
         fail "build v2 failed: $(cat "$tmp/build-v2.log")"
 
@@ -72,7 +81,7 @@ build_debs() {
     DEB_V2="$tmp/debs/kyocera-gdi-mfp_0.1.0-2_amd64.deb"
     [ -f "$DEB_V1" ] || fail "v1 deb not found: $DEB_V1"
     [ -f "$DEB_V2" ] || fail "v2 deb not found: $DEB_V2"
-    ok "built v1 and v2 .deb packages"
+    ok "built v1 (from 93b7549) and v2 (from current) .deb packages"
 }
 
 # --------------------------------------------------------------------------
@@ -117,7 +126,14 @@ pkg_status() {
 }
 
 # --------------------------------------------------------------------------
-# Setup: create manifest with test entries and user data.
+# Run installer uninstall in controlled environment.
+# --------------------------------------------------------------------------
+run_uninstall() {
+    STAGE_ROOT="$1" bash /usr/share/kyocera-gdi-mfp/install.sh --uninstall >"$tmp/uninstall.log" 2>&1
+}
+
+# --------------------------------------------------------------------------
+# Setup: create manifest with test entries.
 # --------------------------------------------------------------------------
 setup_manifest() {
     local manifest="/var/lib/kyocera-gdi-mfp/manifest"
@@ -141,10 +157,11 @@ MANIFEST
 }
 
 # --------------------------------------------------------------------------
-# Setup: create user data and foreign objects.
+# Setup: create user data and foreign objects under /usr/local/kyocera.
+# Only creates directories/files that the test itself owns.
 # --------------------------------------------------------------------------
 setup_user_data() {
-    # User scan data in /usr/local/kyocera/scanner
+    # User scan data in /usr/local/kyocera/scanner (test-created)
     mkdir -p /usr/local/kyocera/scanner
     echo "user-scan-page-1" > /usr/local/kyocera/scanner/page.bin
     echo "user-settings" > /usr/local/kyocera/scanner/settings.ini
@@ -162,11 +179,22 @@ setup_user_data() {
 }
 
 # --------------------------------------------------------------------------
-# Cleanup: remove package and test artifacts.
+# Record SHA256 of all user data files for before/after comparison.
+# --------------------------------------------------------------------------
+snapshot_user_data() {
+    find /usr/local/kyocera -type f -exec sha256sum {} \; 2>/dev/null | sort || true
+}
+
+# --------------------------------------------------------------------------
+# Cleanup: remove only test-created artifacts, never pre-existing system data.
 # --------------------------------------------------------------------------
 cleanup() {
     dpkg --purge kyocera-gdi-mfp >/dev/null 2>&1 || true
-    rm -rf /var/lib/kyocera-gdi-mfp /usr/local/kyocera /tmp/queues /tmp/cups-log 2>/dev/null || true
+    rm -rf "$tmp" 2>/dev/null || true
+    # Only remove test-created directories under /usr/local/kyocera
+    rm -rf /usr/local/kyocera/scanner /usr/local/kyocera/other-package \
+           /usr/local/kyocera/other-app 2>/dev/null || true
+    rm -rf /var/lib/kyocera-gdi-mfp 2>/dev/null || true
 }
 
 # =========================================================================
@@ -194,17 +222,17 @@ L1_clean_install() {
 }
 
 # =========================================================================
-# L2: Upgrade (v1 -> v2)
+# L2: Upgrade (v1 from 93b7549 -> v2 from current)
 # =========================================================================
 L2_upgrade() {
-    echo "=== L2: Upgrade v1 -> v2 ==="
-    # Package already installed from L1
+    echo "=== L2: Upgrade v1->v2 (real commits) ==="
     setup_manifest
     setup_user_data
 
-    # Record queues before upgrade
-    local queues_before
+    # Record queues and user data checksums before upgrade
+    local queues_before data_before
     queues_before="$(cat "$QUEUES_FILE")"
+    data_before="$(snapshot_user_data)"
 
     upgrade_pkg "$DEB_V2"
 
@@ -216,9 +244,10 @@ L2_upgrade() {
     # Check queues preserved during upgrade (prerm upgrade is no-op for queues)
     [ "$(cat "$QUEUES_FILE")" = "$queues_before" ] || fail "L2: queues changed during upgrade"
 
-    # Check user data preserved
-    [ -f /usr/local/kyocera/scanner/page.bin ] || fail "L2: user scan data lost during upgrade"
-    [ -f /usr/local/kyocera/other-package/data.txt ] || fail "L2: other package data lost during upgrade"
+    # Check user data preserved (SHA256 comparison)
+    local data_after
+    data_after="$(snapshot_user_data)"
+    [ "$data_before" = "$data_after" ] || fail "L2: user data checksums changed during upgrade"
 
     ok "L2 passed: upgrade preserves queues and user data"
 }
@@ -228,7 +257,6 @@ L2_upgrade() {
 # =========================================================================
 L3_remove() {
     echo "=== L3: Remove ==="
-    # Package installed with manifest and user data
     setup_manifest
     setup_user_data
 
@@ -240,7 +268,6 @@ L3_remove() {
     echo "$status" | grep -q 'deinstall ok config-files' || fail "L3: unexpected status after remove: $status"
 
     # Check that manifest-recorded queue was removed (prerm removes owned queues)
-    # Kyocera_FS-1120MFP is in manifest -> should be removed
     grep -qxF Kyocera_FS-1120MFP "$QUEUES_FILE" && fail "L3: owned queue not removed on remove"
 
     # Check foreign queues preserved
@@ -297,7 +324,6 @@ L4_purge() {
 # =========================================================================
 L5_repeated_operations() {
     echo "=== L5: Repeated operations ==="
-    # Package purged from L4
     install_deb "$DEB_V2"
     setup_manifest
     setup_user_data
@@ -335,34 +361,55 @@ L5_repeated_operations() {
 }
 
 # =========================================================================
-# L6: Modified installed files
+# L6: Modified installed files - uses install.sh --uninstall (not dpkg)
 # =========================================================================
 L6_modified_files() {
-    echo "=== L6: Modified installed files ==="
+    echo "=== L6: Modified installed files (installer uninstall) ==="
     install_deb "$DEB_V2"
     setup_manifest
     setup_user_data
 
     # Modify an installer-managed file after installation
     echo "user-modified-content" > /usr/lib/cups/filter/rastertokpsl
+    local file_before
+    file_before="$(sha256sum /usr/lib/cups/filter/rastertokpsl)"
 
-    # Remove - the changed file should trigger conflict handling
-    remove_pkg || true  # may exit 3 on conflict
+    # Run the installer's own uninstall (not dpkg remove)
+    # This tests conflict handling: modified file should be preserved
+    set +e
+    run_uninstall "/"
+    local rc=$?
+    set -e
 
-    # User modification should be preserved (copied to conflicts, left in place)
-    # The file may still exist due to conflict handling
-    [ -f /usr/local/kyocera/scanner/page.bin ] || fail "L6: user scan data lost on remove with modified files"
+    # Expect exit code 3 (conflict) because the managed file was modified
+    [ "$rc" = 3 ] || fail "L6: expected exit code 3 (conflict), got $rc"
 
-    # Reinstall and purge
-    install_deb "$DEB_V2"
-    setup_manifest
-    setup_user_data
-    echo "user-modified-content-2" > /usr/lib/cups/filter/rastertokpsl
-    purge_pkg || true
+    # User modification should be preserved (left in place, copied to conflicts)
+    [ -f /usr/lib/cups/filter/rastertokpsl ] || fail "L6: modified file removed by uninstall"
+    [ "$(sha256sum /usr/lib/cups/filter/rastertokpsl)" = "$file_before" ] ||
+        fail "L6: modified file content changed by uninstall"
 
-    [ -f /usr/local/kyocera/scanner/page.bin ] || fail "L6: user scan data lost on purge with modified files"
+    # Check manifest still exists (not fully removed due to conflict)
+    [ -f /var/lib/kyocera-gdi-mfp/manifest ] || fail "L6: manifest removed despite conflict"
 
-    ok "L6 passed: user modifications preserved"
+    # Check conflict directory has the file
+    [ -d /var/lib/kyocera-gdi-mfp/conflicts ] || fail "L6: conflicts directory not created"
+    local conflict_file
+    conflict_file="$(find /var/lib/kyocera-gdi-mfp/conflicts -name rastertokpsl 2>/dev/null | head -1)"
+    [ -n "$conflict_file" ] || fail "L6: modified file not found in conflicts directory"
+
+    # User data preserved
+    [ -f /usr/local/kyocera/scanner/page.bin ] || fail "L6: user scan data lost on uninstall with conflicts"
+
+    # Resolve conflict: restore original content, then uninstall again
+    echo "original-content" > /usr/lib/cups/filter/rastertokpsl
+    set +e
+    run_uninstall "/"
+    rc=$?
+    set -e
+    [ "$rc" = 0 ] || fail "L6: second uninstall after conflict resolution failed: $rc"
+
+    ok "L6 passed: user modifications preserved, conflict handling works"
 }
 
 # =========================================================================
@@ -395,7 +442,7 @@ L7_foreign_queues() {
 }
 
 # =========================================================================
-# L8: Scanner/user data
+# L8: Scanner/user data - byte-for-byte preservation
 # =========================================================================
 L8_scanner_user_data() {
     echo "=== L8: Scanner/user data ==="
@@ -411,15 +458,15 @@ L8_scanner_user_data() {
     mkdir -p /usr/local/kyocera/other-app
     echo "other-app-data" > /usr/local/kyocera/other-app/data.txt
 
-    # Record checksums before purge
+    # Record SHA256 checksums before purge
     local before
-    before="$(find /usr/local/kyocera -type f -exec sha256sum {} \; | sort)"
+    before="$(snapshot_user_data)"
 
     purge_pkg
 
-    # Record checksums after purge
+    # Record SHA256 checksums after purge
     local after
-    after="$(find /usr/local/kyocera -type f -exec sha256sum {} \; | sort)"
+    after="$(snapshot_user_data)"
 
     [ "$before" = "$after" ] || fail "L8: user data changed during purge:
 before: $before
@@ -436,7 +483,7 @@ after:  $after"
 }
 
 # =========================================================================
-# L9: Failure handling
+# L9: Failure handling - corrupted manifest
 # =========================================================================
 L9_failure_handling() {
     echo "=== L9: Failure handling ==="
@@ -444,25 +491,35 @@ L9_failure_handling() {
     setup_manifest
     setup_user_data
 
-    # Corrupt the manifest - remove should fail safely
+    # Record queues and user data before corruption
+    local queues_before data_before
+    queues_before="$(cat "$QUEUES_FILE")"
+    data_before="$(snapshot_user_data)"
+
+    # Corrupt the manifest
     echo "corrupted-line" >> /var/lib/kyocera-gdi-mfp/manifest
 
-    # Remove should fail gracefully
+    # Remove should FAIL with non-zero exit (prerm returns 1 on validation failure)
     if dpkg --remove kyocera-gdi-mfp >"$tmp/dpkg-remove-fail.log" 2>&1; then
         fail "L9: remove succeeded with corrupted manifest"
     fi
 
-    # Nothing should have been removed
+    # Package status unchanged (still installed)
     local status
     status="$(pkg_status)"
     echo "$status" | grep -q 'install ok installed' || fail "L9: package status changed after failed remove"
 
     # Queues unchanged
-    [ "$(cat "$QUEUES_FILE")" = "$(printf '%s\n' Kyocera_FS-1120MFP Kyocera_OfficeColor Kyocera_Mine)" ] ||
+    [ "$(cat "$QUEUES_FILE")" = "$queues_before" ] ||
         fail "L9: queues changed after failed remove"
 
-    # User data unchanged
-    [ -f /usr/local/kyocera/scanner/page.bin ] || fail "L9: user data removed after failed remove"
+    # User data unchanged (SHA256 comparison)
+    local data_after
+    data_after="$(snapshot_user_data)"
+    [ "$data_before" = "$data_after" ] || fail "L9: user data changed after failed remove"
+
+    # Manifest unchanged
+    [ -f /var/lib/kyocera-gdi-mfp/manifest ] || fail "L9: manifest removed after failed remove"
 
     # Fix manifest and retry
     setup_manifest
@@ -473,15 +530,32 @@ L9_failure_handling() {
 }
 
 # =========================================================================
+# L10: Refusal outside isolation
+# =========================================================================
+L10_refusal_outside_isolation() {
+    echo "=== L10: Refusal outside isolation ==="
+    # Run the script without KILCODE_LIFECYCLE_ISOLATED=1
+    # It should exit non-zero immediately before any system changes
+    set +e
+    env -u KILCODE_LIFECYCLE_ISOLATED bash "$repo/tests/test_lifecycle.sh" >"$tmp/refusal.log" 2>&1
+    local rc=$?
+    set -e
+    [ "$rc" != 0 ] || fail "L10: script did not refuse to run outside isolation"
+    grep -q "must only run in an isolated CI container" "$tmp/refusal.log" ||
+        fail "L10: refusal message not found: $(cat "$tmp/refusal.log")"
+
+    ok "L10 passed: script refuses to run outside isolation"
+}
+
+# =========================================================================
 # Main
 # =========================================================================
 echo "========================================="
-echo " Debian .deb lifecycle tests (L1-L9)"
+echo " Debian .deb lifecycle tests (L1-L10)"
 echo "========================================="
 
-# Ensure clean state
+# Ensure clean state (only test-created paths)
 dpkg --purge kyocera-gdi-mfp >/dev/null 2>&1 || true
-rm -rf /var/lib/kyocera-gdi-mfp /usr/local/kyocera 2>/dev/null || true
 
 L1_clean_install
 L2_upgrade
@@ -492,8 +566,9 @@ L6_modified_files
 L7_foreign_queues
 L8_scanner_user_data
 L9_failure_handling
+L10_refusal_outside_isolation
 
 echo
 echo "========================================="
-echo " ALL LIFECYCLE TESTS PASSED (L1-L9)"
+echo " ALL LIFECYCLE TESTS PASSED (L1-L10)"
 echo "========================================="
