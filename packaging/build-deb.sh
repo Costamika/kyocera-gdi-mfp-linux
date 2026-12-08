@@ -88,66 +88,170 @@ set -e
 # never on upgrade/deconfigure, so an upgrade never breaks a working queue.
 
 MANIFEST="/var/lib/kyocera-gdi-mfp/manifest"
-QUEUE_NAME_RE='^Kyocera_[A-Za-z0-9_.-]+$'
 
 # Fail-closed manifest validation with queue collection.
-# Validates the ENTIRE manifest (header, all record types, field counts,
-# queue name format).  Only when the manifest is fully valid does it print
-# queue names (one per line) to stdout and return 0.  Any problem - unknown
-# record type, malformed record, bad queue name, symlink manifest, missing
-# header - causes a non-zero return with no output, so no queue is ever
-# removed.  Validation and queue collection happen in a single pass over the
-# same file descriptor, so the validated data and the removed queues are
-# always consistent.  The last line is processed even if it lacks a trailing
-# LF (read returns non-zero but still populates the variable).
+# Validates the ENTIRE manifest (header, every record type, field content,
+# duplicate paths and backup names).  Only when the manifest is fully valid
+# does it print queue names (one per line) to stdout and return 0.  Any
+# problem - unknown record type, malformed record, bad field content, symlink
+# manifest, missing header - causes a non-zero return with no output, so no
+# queue is ever removed.  Validation and queue collection happen in a single
+# pass over the same file descriptor, so the validated data and the removed
+# queues are always consistent.  The last line is processed even if it lacks a
+# trailing LF (read returns non-zero but still populates the variable).
+#
+# Field-content rules mirror install.sh's manifest_validate() exactly.
+
+is_managed_file() {
+    case "$1" in
+    /usr/lib/cups/filter/rastertokpsl | /usr/lib/cups/filter/rastertokpsl_amd64 | \
+        /etc/sane.d/kyocera.conf | /etc/udev/rules.d/60-kyocera-gdi-mfp.rules | \
+        /etc/tmpfiles.d/kyocera-scanner.conf)
+        return 0
+        ;;
+    esac
+    printf '%s' "$1" | grep -qE \
+        '^/usr/share/cups/model/Kyocera/Kyocera_FS-[0-9]{4}[A-Z]*GDI\.ppd$' && return 0
+    printf '%s' "$1" | grep -qE \
+        '^/usr/lib/(x86_64|i386)-linux-gnu/(libkmip\.so\.1(\.0\.705)?|sane/libsane-kyocera\.so\.1(\.0\.24)?)$' \
+        && return 0
+    return 1
+}
+
+is_managed_dir() {
+    case "$1" in
+    /usr | /usr/share | /usr/lib | /etc | /usr/local | /usr/share/cups | \
+        /usr/share/cups/model | /usr/share/cups/model/Kyocera | /usr/lib/cups | \
+        /usr/lib/cups/filter | /etc/udev | /etc/udev/rules.d | /etc/tmpfiles.d | \
+        /etc/sane.d | /usr/local/kyocera | /usr/local/kyocera/scanner)
+        return 0
+        ;;
+    esac
+    printf '%s' "$1" | grep -qE '^/usr/lib/(x86_64|i386)-linux-gnu(/sane)?$' && return 0
+    return 1
+}
+
+is_identity_ok() {
+    printf '%s' "$1" | grep -qE '^([0-9a-f]{64}|->[^[:cntrl:]]+|dir|missing|\?)$'
+}
+
+is_link_target_ok() {
+    [ "$1" = "." ] && return 1
+    [ "$1" = ".." ] && return 1
+    printf '%s' "$1" | grep -qE '^[^/[:cntrl:]]+$'
+}
+
+check_dup_path() {
+    case " $seen_paths " in
+    *" $1 "*) return 1 ;;
+    esac
+    seen_paths="${seen_paths}${1} "
+    return 0
+}
+
+check_dup_bname() {
+    case " $seen_bnames " in
+    *" $1 "*) return 1 ;;
+    esac
+    seen_bnames="${seen_bnames}${1} "
+    return 0
+}
+
 validated_queues() {
     [ -L "$MANIFEST" ] && return 1        # symlink manifest is not acceptable
     [ -f "$MANIFEST" ] || return 0        # no manifest: nothing to remove
     [ -r "$MANIFEST" ] || return 1
-    [ "$(head -n 1 "$MANIFEST")" = '# kyocera-gdi-mfp manifest v3' ] || return 1
 
     bad=0
     queues=""
+    backup_count=0
+    seen_paths=""
+    seen_bnames=""
+
     exec 3<"$MANIFEST"
-    read -r header <&3                    # consume the header line
-    while IFS= read -r line <&3 || [ -n "$line" ]; do
+
+    # Header line read through the SAME file descriptor as the records.
+    if IFS= read -r header <&3; then
+        :
+    else
+        header=""
+    fi
+    [ "$header" = '# kyocera-gdi-mfp manifest v3' ] || bad=1
+
+    while [ "$bad" = 0 ]; do
+        if IFS= read -r line <&3; then
+            :
+        else
+            # Last line without trailing LF: read returns non-zero but
+            # $line still holds the content.  EOF with empty $line ends loop.
+            [ -n "$line" ] || break
+        fi
         [ -n "$line" ] || continue        # skip empty lines
+
         type="$(printf '%s' "$line" | cut -f1)"
+        a="$(printf '%s' "$line" | cut -f2)"
+        b="$(printf '%s' "$line" | cut -f3)"
+        c="$(printf '%s' "$line" | cut -f4)"
+        d="$(printf '%s' "$line" | cut -f5)"
+
         case "$type" in
-            queue)
-                # queue must have exactly 2 fields: "queue\tNAME"
-                nfields="$(printf '%s\n' "$line" | awk -F'\t' '{print NF}')"
-                [ "$nfields" = 2 ] || bad=1
-                name="$(printf '%s\n' "$line" | cut -f2)"
-                [ -n "$name" ] || bad=1
-                printf '%s\n' "$name" | grep -qE "$QUEUE_NAME_RE" || bad=1
-                if [ "$bad" = 0 ]; then
-                    queues="${queues}${name}
-"
-                fi
+            backup)
+                # backup\tBACKUP_NAME  (fields b, c, d must be empty)
+                [ -z "$b" ] && [ -z "$c" ] && [ -z "$d" ] || bad=1
+                printf '%s' "$a" | grep -qE \
+                    '^backup-[0-9]{8}-[0-9]{6}-[0-9]{9}$' || bad=1
+                backup_count=$((backup_count + 1))
+                [ "$backup_count" -le 1 ] || bad=1
                 ;;
-            backup|dll|dir)
-                # 2 fields: "type\tVALUE"
-                nfields="$(printf '%s\n' "$line" | awk -F'\t' '{print NF}')"
-                [ "$nfields" = 2 ] || bad=1
+            dll)
+                # dll\tkyocera  (field b must be empty)
+                [ "$a" = kyocera ] && [ -z "$b" ] || bad=1
                 ;;
-            file|link)
-                # 3 fields: "type\tPATH\tVALUE"
-                nfields="$(printf '%s\n' "$line" | awk -F'\t' '{print NF}')"
-                [ "$nfields" = 3 ] || bad=1
+            dir)
+                # dir\tPATH  (field b must be empty, path must be managed)
+                [ -z "$b" ] || bad=1
+                is_managed_dir "$a" || bad=1
+                check_dup_path "$a" || bad=1
+                ;;
+            file)
+                # file\tPATH\tFINGERPRINT  (field c must be empty)
+                [ -z "$c" ] || bad=1
+                is_managed_file "$a" || bad=1
+                is_identity_ok "$b" || bad=1
+                check_dup_path "$a" || bad=1
+                ;;
+            link)
+                # link\tPATH\tTARGET  (field c must be empty)
+                [ -z "$c" ] || bad=1
+                is_managed_file "$a" || bad=1
+                is_link_target_ok "$b" || bad=1
+                check_dup_path "$a" || bad=1
                 ;;
             replaced)
-                # 5 fields: "replaced\tPATH\tBNAME\tBID\tIID"
-                nfields="$(printf '%s\n' "$line" | awk -F'\t' '{print NF}')"
-                [ "$nfields" = 5 ] || bad=1
+                # replaced\tPATH\tBACKUP_NAME\tFP1\tFP2  (exactly 5 fields)
+                [ -z "$(printf '%s' "$line" | cut -f6)" ] || bad=1
+                is_managed_file "$a" || bad=1
+                printf '%s' "$b" | grep -qE '^b[0-9]{4}$' || bad=1
+                is_identity_ok "$c" || bad=1
+                is_identity_ok "$d" || bad=1
+                check_dup_path "$a" || bad=1
+                check_dup_bname "$b" || bad=1
+                ;;
+            queue)
+                # queue\tNAME  (field b must be empty)
+                [ -z "$b" ] || bad=1
+                printf '%s' "$a" | grep -qE \
+                    '^Kyocera_[A-Za-z0-9_.-]+$' || bad=1
+                queues="${queues}${a}
+"
                 ;;
             *)
                 # Unknown record type - fail closed.
                 bad=1
                 ;;
         esac
-        [ "$bad" = 0 ] || break
     done
+
     exec 3<&-
     [ "$bad" = 0 ] || return 1
     printf '%s' "$queues"

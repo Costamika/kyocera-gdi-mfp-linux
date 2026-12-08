@@ -347,6 +347,136 @@ grep -qx Kyocera_Office "$c/queues" || fail "P17: foreign queue removed with sym
 [ ! -s "$c/log" ] || fail "P17: CUPS changed with symlink manifest: $(cat "$c/log")"
 echo "ok P17: symlink manifest removes nothing (fail-closed)"
 
+# P18: prerm with invalid backup name (correct field count) removes nothing.
+r="$(mkroot p18)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'backup\tbad-name' \
+    $'queue	Kyocera_FS-1120MFP' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p18"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP Kyocera_Office >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed with invalid backup name: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P18: queue removed with invalid backup name"
+grep -qx Kyocera_Office "$c/queues" || fail "P18: foreign queue removed with invalid backup name"
+[ ! -s "$c/log" ] || fail "P18: CUPS changed with invalid backup name: $(cat "$c/log")"
+echo "ok P18: invalid backup name removes nothing (fail-closed)"
+
+# P19: prerm with invalid dll value removes nothing.
+r="$(mkroot p19)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'dll\tnot-kyocera' \
+    $'queue	Kyocera_FS-1120MFP' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p19"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP Kyocera_Office >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed with invalid dll: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P19: queue removed with invalid dll"
+grep -qx Kyocera_Office "$c/queues" || fail "P19: foreign queue removed with invalid dll"
+[ ! -s "$c/log" ] || fail "P19: CUPS changed with invalid dll: $(cat "$c/log")"
+echo "ok P19: invalid dll value removes nothing (fail-closed)"
+
+# P20: prerm with invalid dir path removes nothing.
+r="$(mkroot p20)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'dir\t/etc/passwd' \
+    $'queue	Kyocera_FS-1120MFP' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p20"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP Kyocera_Office >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed with invalid dir path: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P20: queue removed with invalid dir path"
+grep -qx Kyocera_Office "$c/queues" || fail "P20: foreign queue removed with invalid dir path"
+[ ! -s "$c/log" ] || fail "P20: CUPS changed with invalid dir path: $(cat "$c/log")"
+echo "ok P20: invalid dir path removes nothing (fail-closed)"
+
+# P21: prerm with invalid file fingerprint removes nothing.
+r="$(mkroot p21)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'file\t/usr/lib/cups/filter/rastertokpsl\tnot-a-hex-fingerprint' \
+    $'queue	Kyocera_FS-1120MFP' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p21"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP Kyocera_Office >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed with invalid file fingerprint: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P21: queue removed with invalid file fingerprint"
+grep -qx Kyocera_Office "$c/queues" || fail "P21: foreign queue removed with invalid file fingerprint"
+[ ! -s "$c/log" ] || fail "P21: CUPS changed with invalid file fingerprint: $(cat "$c/log")"
+echo "ok P21: invalid file fingerprint removes nothing (fail-closed)"
+
+# P22: prerm with invalid link target removes nothing.
+r="$(mkroot p22)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'link\t/usr/lib/cups/filter/rastertokpsl\t/../escape' \
+    $'queue	Kyocera_FS-1120MFP' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p22"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP Kyocera_Office >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed with invalid link target: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P22: queue removed with invalid link target"
+grep -qx Kyocera_Office "$c/queues" || fail "P22: foreign queue removed with invalid link target"
+[ ! -s "$c/log" ] || fail "P22: CUPS changed with invalid link target: $(cat "$c/log")"
+echo "ok P22: invalid link target removes nothing (fail-closed)"
+
+# P23: prerm with invalid backup name in replaced removes nothing.
+r="$(mkroot p23)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'replaced\t/usr/lib/cups/filter/rastertokpsl\tbad-name\t?\t?' \
+    $'queue	Kyocera_FS-1120MFP' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p23"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP Kyocera_Office >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed with invalid replaced backup name: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P23: queue removed with invalid replaced backup name"
+grep -qx Kyocera_Office "$c/queues" || fail "P23: foreign queue removed with invalid replaced backup name"
+[ ! -s "$c/log" ] || fail "P23: CUPS changed with invalid replaced backup name: $(cat "$c/log")"
+echo "ok P23: invalid replaced backup name removes nothing (fail-closed)"
+
+# P24: prerm with duplicate managed paths removes nothing.
+r="$(mkroot p24)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'dir\t/usr/local' \
+    $'dir\t/usr/local' \
+    $'queue	Kyocera_FS-1120MFP' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p24"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP Kyocera_Office >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed with duplicate paths: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P24: queue removed with duplicate paths"
+grep -qx Kyocera_Office "$c/queues" || fail "P24: foreign queue removed with duplicate paths"
+[ ! -s "$c/log" ] || fail "P24: CUPS changed with duplicate paths: $(cat "$c/log")"
+echo "ok P24: duplicate managed paths removes nothing (fail-closed)"
+
+# P25: prerm with two backup records removes nothing.
+r="$(mkroot p25)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'backup\tbackup-20260101-000000-000000000' \
+    $'backup\tbackup-20260101-000000-000000001' \
+    $'queue	Kyocera_FS-1120MFP' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p25"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP Kyocera_Office >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed with two backup records: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P25: queue removed with two backup records"
+grep -qx Kyocera_Office "$c/queues" || fail "P25: foreign queue removed with two backup records"
+[ ! -s "$c/log" ] || fail "P25: CUPS changed with two backup records: $(cat "$c/log")"
+echo "ok P25: two backup records removes nothing (fail-closed)"
+
 # =========================================================================
 # postrm tests
 # =========================================================================
