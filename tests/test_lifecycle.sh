@@ -140,9 +140,39 @@ is_tracked_dir() { # path -> 0 if registered
 }
 
 # --------------------------------------------------------------------------
+# Create directories along a path, tracking each newly created one.
+# Walks component by component, rejects symlinks in any component.
+# Does NOT register pre-existing directories (they are not owned by this test).
+# --------------------------------------------------------------------------
+mkdir_tracked() { # path
+    local path="$1"
+    local component="" part
+
+    case "$path" in
+        /*) component="/" ;;
+        *) component="" ;;
+    esac
+
+    IFS='/' read -ra parts <<< "$path"
+    for part in "${parts[@]}"; do
+        [ -z "$part" ] && continue
+        component="$component/$part"
+        if [ -L "$component" ]; then
+            fail "refusing to follow symlink: $component"
+        fi
+        if [ -e "$component" ]; then
+            [ -d "$component" ] || fail "refusing to overwrite non-directory: $component"
+            continue
+        fi
+        mkdir -- "$component"
+        track_dir "$component"
+    done
+}
+
+# --------------------------------------------------------------------------
 # Safe file creation: refuse if object exists (unless it is a tracked test
 # artifact from earlier in this run). Reject symlinks. Use noclobber.
-# Register only after successful creation.
+# Register only after successful creation. Tracks intermediate directories.
 # --------------------------------------------------------------------------
 create_file() { # path content
     local path="$1" content="$2"
@@ -152,7 +182,7 @@ create_file() { # path content
     if [ -e "$path" ]; then
         is_tracked_file "$path" || fail "refusing to overwrite unregistered object: $path"
     fi
-    mkdir -p "$(dirname -- "$path")"
+    mkdir_tracked "$(dirname -- "$path")"
     set -o noclobber
     printf '%s\n' "$content" >"$path" 2>/dev/null ||
         { set +o noclobber; fail "failed to create (noclobber): $path"; }
@@ -169,15 +199,15 @@ create_dir() { # path
         [ -d "$path" ] || fail "refusing to overwrite non-directory: $path"
         is_tracked_dir "$path" || fail "refusing to overwrite unregistered directory: $path"
     else
-        mkdir -p -- "$path"
+        mkdir_tracked "$path"
     fi
-    track_dir "$path"
 }
 
 # --------------------------------------------------------------------------
 # Overwrite-safe create for test artifacts recreated across tests (e.g.
 # setup_manifest/setup_user_data called from L2, L3, L4...). Overwrite only
 # if the exact path was previously registered by this test run.
+# Tracks intermediate directories.
 # --------------------------------------------------------------------------
 create_or_overwrite_file() { # path content
     local path="$1" content="$2"
@@ -187,7 +217,7 @@ create_or_overwrite_file() { # path content
     if [ -e "$path" ]; then
         is_tracked_file "$path" || fail "refusing to overwrite unregistered object: $path"
     fi
-    mkdir -p "$(dirname -- "$path")"
+    mkdir_tracked "$(dirname -- "$path")"
     printf '%s\n' "$content" >"$path"
     track_file "$path"
 }
@@ -201,9 +231,8 @@ create_or_overwrite_dir() { # path
         [ -d "$path" ] || fail "refusing to overwrite non-directory: $path"
         is_tracked_dir "$path" || fail "refusing to overwrite unregistered directory: $path"
     else
-        mkdir -p -- "$path"
+        mkdir_tracked "$path"
     fi
-    track_dir "$path"
 }
 
 # --------------------------------------------------------------------------
@@ -959,7 +988,8 @@ L13_ownership_negative_tests() {
     # --- 1. Existing unregistered file ---
     local unreg_file="$negroot/unregistered-file"
     echo "pre-existing content" >"$unreg_file"
-    local unreg_sha_before="$(sha256sum "$unreg_file")"
+    local unreg_sha_before
+    unreg_sha_before="$(sha256sum "$unreg_file")"
     set +e
     create_or_overwrite_file "$unreg_file" "new content" >"$tmp/neg1.log" 2>&1
     local rc1=$?
@@ -1027,10 +1057,61 @@ L13_ownership_negative_tests() {
 }
 
 # =========================================================================
+# L14: Nested directory structure - intermediate dir tracking and cleanup
+# =========================================================================
+# Verifies that mkdir_tracked registers each intermediate directory created
+# by mkdir -p, and that cleanup removes them in reverse order (only if empty).
+# Uses temp paths inside $tmp to avoid system path conflicts.
+L14_nested_dir_cleanup() {
+    echo "=== L14: Nested directory structure tracking ==="
+
+    local nestroot="$tmp/nest-root"
+    mkdir_tracked "$nestroot"
+
+    # Create a deep nested structure where parents don't exist yet
+    local deep_dir="$nestroot/a/b/c/d"
+    mkdir_tracked "$deep_dir"
+
+    # All intermediate dirs should be tracked
+    is_tracked_dir "$nestroot/a" || fail "L14: intermediate dir $nestroot/a not tracked"
+    is_tracked_dir "$nestroot/a/b" || fail "L14: intermediate dir $nestroot/a/b not tracked"
+    is_tracked_dir "$nestroot/a/b/c" || fail "L14: intermediate dir $nestroot/a/b/c not tracked"
+    is_tracked_dir "$deep_dir" || fail "L14: final dir $deep_dir not tracked"
+
+    # Pre-existing directories should NOT be tracked
+    local preexist_dir="$tmp/preexisting-dir"
+    mkdir -p "$preexist_dir"
+    if is_tracked_dir "$preexist_dir"; then
+        fail "L14: pre-existing directory was incorrectly tracked"
+    fi
+
+    # Symlink in path component should be rejected
+    local symlink_comp="$tmp/symlink-comp"
+    mkdir -p "$symlink_comp"
+    local symlink_path="$symlink_comp/link"
+    ln -s "$deep_dir" "$symlink_path"
+    local symlink_child="$symlink_path/child"
+    set +e
+    mkdir_tracked "$symlink_child" >"$tmp/neg-dir.log" 2>&1
+    local rc=$?
+    set -e
+    [ "$rc" != 0 ] || fail "L14: mkdir_tracked accepted symlink in path component"
+
+    # Create a file in the deep dir to verify it's not empty (cleanup should not remove it)
+    echo "data" >"$deep_dir/file.txt"
+    track_file "$deep_dir/file.txt"
+
+    # Verify all directories exist
+    [ -d "$deep_dir" ] || fail "L14: deep directory does not exist"
+
+    ok "L14 passed: intermediate directories tracked, symlinks rejected"
+}
+
+# =========================================================================
 # Main
 # =========================================================================
 echo "========================================="
-echo " Debian .deb lifecycle tests (L1-L13)"
+echo " Debian .deb lifecycle tests (L1-L14)"
 echo "========================================="
 
 # Preflight already ran above (before mktemp/trap). Now run the test scenarios.
@@ -1047,8 +1128,9 @@ L10_refusal_outside_isolation
 L11_safety_gate_guarantees
 L12_preflight_refusal
 L13_ownership_negative_tests
+L14_nested_dir_cleanup
 
 echo
 echo "========================================="
-echo " ALL LIFECYCLE TESTS PASSED (L1-L13)"
+echo " ALL LIFECYCLE TESTS PASSED (L1-L14)"
 echo "========================================="

@@ -36,7 +36,8 @@ jobs:
     steps:
       - name: install dependencies
         run: |
-          apt-get update -qq && apt-get install -y -qq dpkg git ca-certificates >/dev/null 2>&1
+          apt-get update -qq && apt-get install -y -qq dpkg git ca-certificates \
+            cups cups-client curl unzip ghostscript libsane-common udev >/dev/null 2>&1
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
