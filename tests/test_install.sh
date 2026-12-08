@@ -493,6 +493,59 @@ run_uninstall "$st" || fail "valid manifest rejected: $(cat "$tmp/out.log")"
 exists "$st/usr/lib/cups/filter/rastertokpsl" && fail "valid manifest: our file not removed"
 
 # --------------------------------------------------------------------------
+# 10-18. Field count validation: exact number of TAB-separated fields per
+#        record type.  Extra or missing fields must cause refusal.
+# --------------------------------------------------------------------------
+
+# P34: queue with trailing TAB (3 fields instead of 2)
+st="$tmp/m-fq-tab"; mkdir -p "$st"; printf 'canary\n' >"$st/canary"
+mk_manifest "$st" $'queue\tKyocera_FS-1120MFP\t'
+expect_refusal "queue trailing TAB" "$st"
+exists "$st/canary" || fail "queue trailing TAB: canary removed"
+
+# P35: queue with extra empty fields (4 fields instead of 2)
+st="$tmp/m-fq-extra"; mkdir -p "$st"; printf 'canary\n' >"$st/canary"
+mk_manifest "$st" $'queue\tKyocera_FS-1120MFP\t\textra'
+expect_refusal "queue extra fields" "$st"
+exists "$st/canary" || fail "queue extra fields: canary removed"
+
+# P36: dll with extra field (3 fields instead of 2)
+st="$tmp/m-fd-extra"; mkdir -p "$st"; printf 'canary\n' >"$st/canary"
+mk_manifest "$st" $'dll\tkyocera\textra'
+expect_refusal "dll extra field" "$st"
+exists "$st/canary" || fail "dll extra field: canary removed"
+
+# P37: dir with trailing TAB (3 fields instead of 2)
+st="$tmp/m-dd-tab"; mkdir -p "$st"; printf 'canary\n' >"$st/canary"
+mk_manifest "$st" $'dir\t/usr/local\t'
+expect_refusal "dir trailing TAB" "$st"
+exists "$st/canary" || fail "dir trailing TAB: canary removed"
+
+# P38: file with extra empty field (4 fields instead of 3)
+st="$tmp/m-ff-extra"; mkdir -p "$st"; printf 'canary\n' >"$st/canary"
+mk_manifest "$st" $'file\t/usr/lib/cups/filter/rastertokpsl\t?\t'
+expect_refusal "file extra field" "$st"
+exists "$st/canary" || fail "file extra field: canary removed"
+
+# P39: link with extra field (4 fields instead of 3)
+st="$tmp/m-ll-extra"; mkdir -p "$st"; printf 'canary\n' >"$st/canary"
+mk_manifest "$st" $'link\t/etc/sane.d/kyocera.conf\tvendor\t'
+expect_refusal "link extra field" "$st"
+exists "$st/canary" || fail "link extra field: canary removed"
+
+# P40: replaced with sixth field (6 fields instead of 5)
+st="$tmp/m-rr-extra"; mkdir -p "$st"; printf 'canary\n' >"$st/canary"
+mk_manifest "$st" $'replaced\t/etc/sane.d/kyocera.conf\tb0001\t?\t?\textra'
+expect_refusal "replaced sixth field" "$st"
+exists "$st/canary" || fail "replaced sixth field: canary removed"
+
+# P41: backup with additional fields (4 fields instead of 2)
+st="$tmp/m-bk-extra"; mkdir -p "$st"; printf 'canary\n' >"$st/canary"
+mk_manifest "$st" $'backup\tbackup-20260101-000000-000000000\textra'
+expect_refusal "backup extra fields" "$st"
+exists "$st/canary" || fail "backup extra fields: canary removed"
+
+# --------------------------------------------------------------------------
 # CUPS queue ownership.  The CUPS tools are replaced by stubs that keep the
 # queue list in a file, so no real queue is ever touched.
 # --------------------------------------------------------------------------
@@ -524,6 +577,26 @@ STUB
 chmod +x "$cq/lpstat" "$cq/lpadmin" "$cq/lpinfo"
 export LPSTAT="$cq/lpstat" LPADMIN="$cq/lpadmin" LPINFO="$cq/lpinfo"
 reset_queues() { printf '%s\n' Kyocera_FS-1120MFP Kyocera_OfficeColor Kyocera_Mine >"$QUEUES_FILE"; : >"$CUPS_LOG"; CUPS_RUNNING=1; }
+
+# Q0: a valid manifest with all seven record types passes validation
+#     and the recorded queue is removed.
+st="$tmp/q0"; mkdir -p "$st"; reset_queues
+bdir="$st/var/lib/kyocera-gdi-mfp/backup-20260101-000000-000000000"
+mkdir -p "$bdir"
+printf 'backup-data\n' >"$bdir/b0001"
+bsum="$(sha256sum "$bdir/b0001" | cut -d' ' -f1)"
+recl="$(printf 'replaced\t/etc/udev/rules.d/60-kyocera-gdi-mfp.rules\tb0001\t%s\t?' "$bsum")"
+mk_manifest "$st" \
+    $'backup\tbackup-20260101-000000-000000000' \
+    $'dll\tkyocera' \
+    $'dir\t/usr/local' \
+    $'file\t/usr/lib/cups/filter/rastertokpsl\t?' \
+    $'link\t/etc/sane.d/kyocera.conf\tvendor-binary' \
+    "$recl" \
+    $'queue\tKyocera_FS-1120MFP'
+run_uninstall "$st" || fail "all-types manifest rejected: $(cat "$tmp/out.log")"
+[ "$(cat "$CUPS_LOG")" = "-x Kyocera_FS-1120MFP" ] || fail "unexpected lpadmin calls: $(cat "$CUPS_LOG")"
+grep -qxF Kyocera_FS-1120MFP "$QUEUES_FILE" && fail "all-types: queue not removed"
 
 # Q1: uninstall removes only the queue the manifest records.
 st="$tmp/q1"; mkdir -p "$st"; reset_queues

@@ -375,7 +375,7 @@ migrate_manifest() {
 # Validate the whole manifest before any deletion.  Any problem aborts the
 # uninstall with a diagnostic and nothing is removed.
 manifest_validate() {
-    local line n=0 type a b c d seen_names=" " backup_count=0
+    local line n=0 type a b c d nfields seen_names=" " backup_count=0
     local -A seen_paths=()
     [ -f "$MANIFEST" ] || return 1
     if [ "$(head -n 1 "$MANIFEST")" != "$MANIFEST_HEADER" ]; then
@@ -385,32 +385,40 @@ manifest_validate() {
     while IFS= read -r line || [ -n "$line" ]; do
         n=$((n + 1))
         [ "$n" -eq 1 ] && continue
+        nfields="$(printf '%s\n' "$line" | awk -F'\t' '{print NF}')"
         IFS=$'\t' read -r type a b c d <<<"$line" || true
         local bad=""
         case "$type" in
         backup)
+            [ "$nfields" = 2 ] || bad="invalid backup record"
             [ -z "$c" ] && [ -z "$d" ] && [[ "$a" =~ $BACKUP_NAME_RE ]] && [ -z "$b" ] ||
                 bad="invalid backup record"
             backup_count=$((backup_count + 1))
             ;;
         file)
+            [ "$nfields" = 3 ] || bad="invalid or unmanaged file record"
             [ -z "$c" ] && managed_file_path "$a" && identity_ok "$b" || bad="invalid or unmanaged file record"
             ;;
         link)
+            [ "$nfields" = 3 ] || bad="invalid or unmanaged link record"
             managed_file_path "$a" && [[ "$b" =~ ^[^/[:cntrl:]]+$ ]] && [ "$b" != "." ] && [ "$b" != ".." ] &&
                 [ -z "$c" ] || bad="invalid or unmanaged link record"
             ;;
         replaced)
+            [ "$nfields" = 5 ] || bad="invalid or unmanaged replaced record"
             managed_file_path "$a" && [[ "$b" =~ ^b[0-9]{4}$ ]] && identity_ok "$c" && identity_ok "$d" ||
                 bad="invalid or unmanaged replaced record"
             ;;
         dll)
+            [ "$nfields" = 2 ] || bad="invalid dll record"
             [ "$a" = kyocera ] && [ -z "$b" ] || bad="invalid dll record"
             ;;
         queue)
+            [ "$nfields" = 2 ] || bad="invalid queue record"
             [ -z "$b" ] && [[ "$a" =~ ^Kyocera_[A-Za-z0-9_.-]+$ ]] || bad="invalid queue record"
             ;;
         dir)
+            [ "$nfields" = 2 ] || bad="invalid or unmanaged dir record"
             managed_dir_path "$a" && [ -z "$b" ] || bad="invalid or unmanaged dir record"
             ;;
         *)
