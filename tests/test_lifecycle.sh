@@ -1,20 +1,25 @@
 #!/usr/bin/env bash
-# Debian .deb lifecycle integration tests (L1-L11).
-# Runs ONLY in an isolated CI container (GitHub Actions container: ubuntu-24.04).
+# Debian .deb lifecycle integration tests (L1-L12).
+# Runs ONLY in a disposable CI container (GitHub Actions: ubuntu-24.04).
 # Uses real dpkg for install/remove/purge/upgrade.
 # CUPS tools are stubbed - no real queues are touched.
 # Refuses to run outside an isolated environment.
+# This test creates and removes files under /var/lib/kyocera-gdi-mfp and
+# /usr/local/kyocera; it must never run on a system with pre-existing data
+# in those locations.
 
-# --------------------------------------------------------------------------
-# P0 Safety: refuse to run outside an explicitly isolated environment.
-# Check happens BEFORE any system changes: before mktemp, trap, dpkg, rm -rf.
-# Requires BOTH:
+# =========================================================================
+# P0 Safety gate - BEFORE mktemp, trap, dpkg, or any filesystem change.
+# Requires ALL of:
 #   - KILCODE_LIFECYCLE_ISOLATED=1 (explicit opt-in from CI job)
 #   - Container environment indicators (/.dockerenv or /proc/1/cgroup)
+#   - CI context (GITHUB_ACTIONS=true and GITHUB_WORKFLOW set)
 # A single env var is not sufficient proof of isolation.
-# --------------------------------------------------------------------------
+# =========================================================================
 is_isolated() {
     [ "${KILCODE_LIFECYCLE_ISOLATED:-}" = "1" ] || return 1
+    [ "${GITHUB_ACTIONS:-false}" = "true" ] || return 1
+    [ -n "${GITHUB_WORKFLOW:-}" ] || return 1
     if [ -f /.dockerenv ]; then return 0; fi
     if [ -r /proc/1/cgroup ]; then
         grep -qE 'docker|containerd|kubepods' /proc/1/cgroup 2>/dev/null && return 0
@@ -23,8 +28,9 @@ is_isolated() {
 }
 
 if ! is_isolated; then
-    echo "FAIL: lifecycle tests must only run in an isolated CI container" >&2
-    echo "  Requires KILCODE_LIFECYCLE_ISOLATED=1 AND container environment indicators" >&2
+    echo "FAIL: lifecycle tests must only run in a disposable CI container" >&2
+    echo "  Requires KILCODE_LIFECYCLE_ISOLATED=1, GITHUB_ACTIONS=true," >&2
+    echo "  GITHUB_WORKFLOW, and container environment indicators" >&2
     exit 1
 fi
 
@@ -38,6 +44,13 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 ok() { echo "ok: $1"; }
 
 # --------------------------------------------------------------------------
+# PACKAGE_TOUCHED_BY_TEST: set to 1 immediately before the first dpkg -i
+# (only after preflight confirms the package is absent). cleanup() uses this
+# to decide whether to purge. Never purge a package that existed before the test.
+# --------------------------------------------------------------------------
+PACKAGE_TOUCHED_BY_TEST=0
+
+# --------------------------------------------------------------------------
 # Track paths created by this test run for safe cleanup.
 # Only tracked paths are removed; pre-existing system data is never touched.
 # --------------------------------------------------------------------------
@@ -48,11 +61,118 @@ track_file() { TEST_FILES+=("$1"); }
 track_dir() { TEST_DIRS+=("$1"); }
 
 # --------------------------------------------------------------------------
+# Safe create: fail if the object already exists. Uses noclobber for files.
+# Registers the path only after successful creation.
+# --------------------------------------------------------------------------
+create_file() { # path content
+    local path="$1" content="$2"
+    if [ -e "$path" ] || [ -L "$path" ]; then
+        fail "refusing to overwrite existing object: $path"
+    fi
+    mkdir -p "$(dirname -- "$path")"
+    set -o noclobber
+    printf '%s\n' "$content" >"$path" 2>/dev/null ||
+        { set +o noclobber; fail "failed to create (noclobber): $path"; }
+    set +o noclobber
+    track_file "$path"
+}
+
+create_dir() { # path
+    local path="$1"
+    if [ -e "$path" ] || [ -L "$path" ]; then
+        fail "refusing to overwrite existing object: $path"
+    fi
+    mkdir -p -- "$path"
+    track_dir "$path"
+}
+
+# --------------------------------------------------------------------------
+# Overwrite-safe create: creates if absent, overwrites if it is a test
+# artifact from an earlier test in this run. Preflight confirmed absence at
+# run start, so any existing object here is one we created earlier.
+# --------------------------------------------------------------------------
+create_or_overwrite_file() { # path content
+    local path="$1" content="$2"
+    mkdir -p "$(dirname -- "$path")"
+    if [ -e "$path" ] || [ -L "$path" ]; then
+        # Test artifact from earlier in this run - safe to overwrite.
+        printf '%s\n' "$content" >"$path"
+    else
+        set -o noclobber
+        printf '%s\n' "$content" >"$path" 2>/dev/null ||
+            { set +o noclobber; fail "failed to create: $path"; }
+        set +o noclobber
+    fi
+    track_file "$path"
+}
+
+create_or_overwrite_dir() { # path
+    local path="$1"
+    if [ -e "$path" ] && [ ! -d "$path" ]; then
+        fail "refusing to overwrite non-directory object: $path"
+    fi
+    mkdir -p -- "$path"
+    track_dir "$path"
+}
+
+# --------------------------------------------------------------------------
+# Preflight: refuse to run if the package is installed or if any target
+# path already exists. Runs before any dpkg, cat >, echo >, or mkdir.
+# --------------------------------------------------------------------------
+preflight() {
+    # Package must not be installed and not in an intermediate dpkg state.
+    if dpkg -s kyocera-gdi-mfp >/dev/null 2>&1; then
+        fail "preflight: kyocera-gdi-mfp is installed; refusing to run"
+    fi
+    local status
+    status="$(dpkg -s kyocera-gdi-mfp 2>&1 || true)"
+    if echo "$status" | grep -qiE 'half-installed|half-configured|unpacked|config-files'; then
+        fail "preflight: kyocera-gdi-mfp in ambiguous dpkg state; refusing to run"
+    fi
+
+    # All paths the tests will create/modify must be absent.
+    local paths=(
+        /var/lib/kyocera-gdi-mfp/manifest
+        /var/lib/kyocera-gdi-mfp/backup-20260101-000000-000000000/b0001
+        /usr/local/kyocera/scanner/page.bin
+        /usr/local/kyocera/scanner/settings.ini
+        /usr/local/kyocera/other-package/data.txt
+        /usr/local/kyocera/scanner/deep/nested/page_001.bin
+        /usr/local/kyocera/scanner/page_001.bin
+        /usr/local/kyocera/scanner/page_002.bin
+        /usr/local/kyocera/scanner/page_003.bin
+        /usr/local/kyocera/other-app/data.txt
+    )
+    local p
+    for p in "${paths[@]}"; do
+        if [ -e "$p" ] || [ -L "$p" ]; then
+            fail "preflight: $p already exists; refusing to overwrite or delete"
+        fi
+    done
+
+    # Directories that tests will create must not exist either.
+    local dirs=(
+        /var/lib/kyocera-gdi-mfp
+        /usr/local/kyocera/scanner
+        /usr/local/kyocera/other-package
+        /usr/local/kyocera/scanner/deep/nested
+        /usr/local/kyocera/other-app
+    )
+    local d
+    for d in "${dirs[@]}"; do
+        if [ -e "$d" ] || [ -L "$d" ]; then
+            fail "preflight: $d already exists; refusing to overwrite or delete"
+        fi
+    done
+
+    ok "preflight: package absent, all target paths free"
+}
+
+# --------------------------------------------------------------------------
 # Stubs: CUPS tools that never touch real queues.
 # --------------------------------------------------------------------------
 stubdir="$tmp/cups-stub"
-mkdir -p "$stubdir"
-track_dir "$stubdir"
+create_dir "$stubdir"
 
 cat >"$stubdir/lpstat" <<'EOF'
 #!/bin/bash
@@ -164,11 +284,13 @@ run_uninstall() {
 
 # --------------------------------------------------------------------------
 # Setup: create manifest with test entries.
+# Creates or overwrites (test artifacts from earlier in this run are safe).
 # --------------------------------------------------------------------------
 setup_manifest() {
-    local manifest="/var/lib/kyocera-gdi-mfp/manifest"
-    mkdir -p /var/lib/kyocera-gdi-mfp
-    track_dir /var/lib/kyocera-gdi-mfp
+    local manifest_dir="/var/lib/kyocera-gdi-mfp"
+    local manifest="$manifest_dir/manifest"
+    create_or_overwrite_dir "$manifest_dir"
+
     cat >"$manifest" <<'MANIFEST'
 # kyocera-gdi-mfp manifest v3
 backup	backup-20260101-000000-000000000
@@ -182,12 +304,9 @@ MANIFEST
     track_file "$manifest"
 
     # Create backup file referenced by replaced record
-    mkdir -p /var/lib/kyocera-gdi-mfp/backup-20260101-000000-000000000
-    track_dir /var/lib/kyocera-gdi-mfp/backup-20260101-000000-000000000
-    echo "backup-data" > /var/lib/kyocera-gdi-mfp/backup-20260101-000000-000000000/b0001
-    track_file /var/lib/kyocera-gdi-mfp/backup-20260101-000000-000000000/b0001
-
-    ok "manifest created with all record types"
+    local backup_dir="$manifest_dir/backup-20260101-000000000"
+    create_or_overwrite_dir "$backup_dir"
+    create_or_overwrite_file "$backup_dir/b0001" "backup-data"
 }
 
 # --------------------------------------------------------------------------
@@ -195,18 +314,12 @@ MANIFEST
 # Only creates directories/files that the test itself owns.
 # --------------------------------------------------------------------------
 setup_user_data() {
-    # User scan data in /usr/local/kyocera/scanner (test-created)
-    [ -d /usr/local/kyocera/scanner ] || track_dir /usr/local/kyocera/scanner
-    mkdir -p /usr/local/kyocera/scanner
-    echo "user-scan-page-1" > /usr/local/kyocera/scanner/page.bin
-    track_file /usr/local/kyocera/scanner/page.bin
-    echo "user-settings" > /usr/local/kyocera/scanner/settings.ini
-    track_file /usr/local/kyocera/scanner/settings.ini
+    create_or_overwrite_dir "/usr/local/kyocera/scanner"
+    create_or_overwrite_file "/usr/local/kyocera/scanner/page.bin" "user-scan-page-1"
+    create_or_overwrite_file "/usr/local/kyocera/scanner/settings.ini" "user-settings"
 
-    [ -d /usr/local/kyocera/other-package ] || track_dir /usr/local/kyocera/other-package
-    mkdir -p /usr/local/kyocera/other-package
-    echo "other-package-data" > /usr/local/kyocera/other-package/data.txt
-    track_file /usr/local/kyocera/other-package/data.txt
+    create_or_overwrite_dir "/usr/local/kyocera/other-package"
+    create_or_overwrite_file "/usr/local/kyocera/other-package/data.txt" "other-package-data"
 
     # Foreign CUPS queues (not owned by installer)
     export QUEUES_FILE="$tmp/queues"
@@ -229,26 +342,23 @@ snapshot_user_data() {
 
 # --------------------------------------------------------------------------
 # Cleanup: remove only test-created artifacts, never pre-existing system data.
+# Purge package only if this test run installed it (PACKAGE_TOUCHED_BY_TEST=1).
 # --------------------------------------------------------------------------
 cleanup() {
-    # Purge package if installed (dpkg handles its own file removal safely)
-    if dpkg -s kyocera-gdi-mfp >/dev/null 2>&1; then
+    if [ "$PACKAGE_TOUCHED_BY_TEST" = 1 ]; then
         dpkg --purge kyocera-gdi-mfp >/dev/null 2>&1 || true
     fi
-    # Remove test-created files only
     if [ "${#TEST_FILES[@]}" -gt 0 ]; then
         for f in "${TEST_FILES[@]}"; do
             [ -f "$f" ] && rm -f "$f" 2>/dev/null || true
         done
     fi
-    # Remove test-created directories (reverse order, rmdir best effort)
     if [ "${#TEST_DIRS[@]}" -gt 0 ]; then
         for ((i = ${#TEST_DIRS[@]} - 1; i >= 0; i--)); do
             d="${TEST_DIRS[$i]}"
             [ -d "$d" ] && rmdir "$d" 2>/dev/null || true
         done
     fi
-    # Remove temp directory (ours, safe)
     rm -rf "$tmp" 2>/dev/null || true
 }
 
@@ -258,6 +368,7 @@ cleanup() {
 L1_clean_install() {
     echo "=== L1: Clean install ==="
     build_debs
+    PACKAGE_TOUCHED_BY_TEST=1
     install_deb "$DEB_V1"
 
     # Check dpkg status
@@ -416,23 +527,64 @@ L5_repeated_operations() {
 }
 
 # =========================================================================
-# L6: Modified installed files - uses install.sh --uninstall (not dpkg)
+# L6: Modified installed files - uses install.sh --uninstall with STAGE_ROOT
 # =========================================================================
+# L6 tests conflict handling WITHOUT writing to real /usr/lib/cups/filter/.
+# A separate STAGE_ROOT inside $tmp redirects all installer paths.
 L6_modified_files() {
-    echo "=== L6: Modified installed files (installer uninstall) ==="
-    install_deb "$DEB_V2"
-    setup_manifest
-    setup_user_data
+    echo "=== L6: Modified installed files (installer uninstall, STAGE_ROOT) ==="
+    local l6root="$tmp/l6-root"
+    mkdir -p "$l6root"
+    track_dir "$l6root"
 
-    # Modify an installer-managed file after installation
-    echo "user-modified-content" > /usr/lib/cups/filter/rastertokpsl
+    # Build manifest inside STAGE_ROOT
+    local manifest_dir="$l6root/var/lib/kyocera-gdi-mfp"
+    local manifest="$manifest_dir/manifest"
+    mkdir -p "$manifest_dir"
+    track_dir "$manifest_dir"
+    cat >"$manifest" <<'MANIFEST'
+# kyocera-gdi-mfp manifest v3
+backup	backup-20260101-000000-000000000
+dll	kyocera
+dir	/usr/local
+file	/usr/lib/cups/filter/rastertokpsl	?
+link	/etc/sane.d/kyocera.conf	vendor-binary
+replaced	/etc/udev/rules.d/60-kyocera-gdi-mfp.rules	b0001	?	?
+queue	Kyocera_FS-1120MFP
+MANIFEST
+    track_file "$manifest"
+
+    # Create backup file referenced by replaced record
+    local backup_dir="$manifest_dir/backup-20260101-000000000"
+    mkdir -p "$backup_dir"
+    track_dir "$backup_dir"
+    echo "backup-data" >"$backup_dir/b0001"
+    track_file "$backup_dir/b0001"
+
+    # Create rastertokpsl fixture inside STAGE_ROOT (not the real system file)
+    local filter_dir="$l6root/usr/lib/cups/filter"
+    mkdir -p "$filter_dir"
+    track_dir "$filter_dir"
+    echo "original-raster-content" >"$filter_dir/rastertokpsl"
+    track_file "$filter_dir/rastertokpsl"
+
+    # Create user data inside STAGE_ROOT
+    local scanner_dir="$l6root/usr/local/kyocera/scanner"
+    mkdir -p "$scanner_dir"
+    track_dir "$scanner_dir"
+    echo "user-scan-page-1" >"$scanner_dir/page.bin"
+    track_file "$scanner_dir/page.bin"
+
+    # Record original checksum
     local file_before
-    file_before="$(sha256sum /usr/lib/cups/filter/rastertokpsl)"
+    file_before="$(sha256sum "$filter_dir/rastertokpsl")"
 
-    # Run the installer's own uninstall (not dpkg remove)
-    # This tests conflict handling: modified file should be preserved
+    # Modify the fixture to simulate user change
+    echo "user-modified-content" >"$filter_dir/rastertokpsl"
+
+    # Run installer's own uninstall with STAGE_ROOT (not the real filesystem)
     set +e
-    run_uninstall "/"
+    run_uninstall "$l6root"
     local rc=$?
     set -e
 
@@ -440,26 +592,26 @@ L6_modified_files() {
     [ "$rc" = 3 ] || fail "L6: expected exit code 3 (conflict), got $rc"
 
     # User modification should be preserved (left in place, copied to conflicts)
-    [ -f /usr/lib/cups/filter/rastertokpsl ] || fail "L6: modified file removed by uninstall"
-    [ "$(sha256sum /usr/lib/cups/filter/rastertokpsl)" = "$file_before" ] ||
+    [ -f "$filter_dir/rastertokpsl" ] || fail "L6: modified file removed by uninstall"
+    [ "$(sha256sum "$filter_dir/rastertokpsl")" = "$(printf 'user-modified-content' | sha256sum | cut -d' ' -f1)" ] ||
         fail "L6: modified file content changed by uninstall"
 
     # Check manifest still exists (not fully removed due to conflict)
-    [ -f /var/lib/kyocera-gdi-mfp/manifest ] || fail "L6: manifest removed despite conflict"
+    [ -f "$manifest" ] || fail "L6: manifest removed despite conflict"
 
     # Check conflict directory has the file
-    [ -d /var/lib/kyocera-gdi-mfp/conflicts ] || fail "L6: conflicts directory not created"
+    [ -d "$manifest_dir/conflicts" ] || fail "L6: conflicts directory not created"
     local conflict_file
-    conflict_file="$(find /var/lib/kyocera-gdi-mfp/conflicts -name rastertokpsl 2>/dev/null | head -1)"
+    conflict_file="$(find "$manifest_dir/conflicts" -name 'usr__lib__cups__filter__rastertokpsl-*' 2>/dev/null | head -1)"
     [ -n "$conflict_file" ] || fail "L6: modified file not found in conflicts directory"
 
     # User data preserved
-    [ -f /usr/local/kyocera/scanner/page.bin ] || fail "L6: user scan data lost on uninstall with conflicts"
+    [ -f "$scanner_dir/page.bin" ] || fail "L6: user scan data lost on uninstall with conflicts"
 
     # Resolve conflict: restore original content, then uninstall again
-    echo "original-content" > /usr/lib/cups/filter/rastertokpsl
+    echo "original-raster-content" >"$filter_dir/rastertokpsl"
     set +e
-    run_uninstall "/"
+    run_uninstall "$l6root"
     rc=$?
     set -e
     [ "$rc" = 0 ] || fail "L6: second uninstall after conflict resolution failed: $rc"
@@ -504,21 +656,16 @@ L8_scanner_user_data() {
     install_deb "$DEB_V2"
     setup_manifest
 
-    # Create various user data files
+    # Create various user data files (preflight already confirmed they are absent)
     mkdir -p /usr/local/kyocera/scanner/deep/nested
     track_dir /usr/local/kyocera/scanner/deep/nested
-    echo "scan-data-1" > /usr/local/kyocera/scanner/page_001.bin
-    track_file /usr/local/kyocera/scanner/page_001.bin
-    echo "scan-data-2" > /usr/local/kyocera/scanner/page_002.bin
-    track_file /usr/local/kyocera/scanner/page_002.bin
-    echo "scan-data-3" > /usr/local/kyocera/scanner/deep/nested/page_003.bin
-    track_file /usr/local/kyocera/scanner/deep/nested/page_003.bin
-    echo "user-config" > /usr/local/kyocera/scanner/settings.ini
-    track_file /usr/local/kyocera/scanner/settings.ini
+    create_or_overwrite_file "/usr/local/kyocera/scanner/page_001.bin" "scan-data-1"
+    create_or_overwrite_file "/usr/local/kyocera/scanner/page_002.bin" "scan-data-2"
+    create_or_overwrite_file "/usr/local/kyocera/scanner/deep/nested/page_003.bin" "scan-data-3"
+    create_or_overwrite_file "/usr/local/kyocera/scanner/settings.ini" "user-config"
     mkdir -p /usr/local/kyocera/other-app
     track_dir /usr/local/kyocera/other-app
-    echo "other-app-data" > /usr/local/kyocera/other-app/data.txt
-    track_file /usr/local/kyocera/other-app/data.txt
+    create_or_overwrite_file "/usr/local/kyocera/other-app/data.txt" "other-app-data"
 
     # Record SHA256 checksums before purge
     local before
@@ -603,7 +750,7 @@ L10_refusal_outside_isolation() {
     local rc=$?
     set -e
     [ "$rc" != 0 ] || fail "L10: script did not refuse to run outside isolation"
-    grep -q "must only run in an isolated CI container" "$tmp/refusal.log" ||
+    grep -q "must only run in a disposable CI container" "$tmp/refusal.log" ||
         fail "L10: refusal message not found: $(cat "$tmp/refusal.log")"
 
     ok "L10 passed: script refuses to run outside isolation"
@@ -652,7 +799,7 @@ EOF
     [ ! -s "$dpkg_log" ] || fail "L11: dpkg was called during refusal: $(cat "$dpkg_log")"
 
     # Refusal message present
-    grep -q "must only run in an isolated CI container" "$tmp/safety-gate.log" ||
+    grep -q "must only run in a disposable CI container" "$tmp/safety-gate.log" ||
         fail "L11: refusal message not found"
 
     # System directories unchanged
@@ -668,14 +815,69 @@ EOF
 }
 
 # =========================================================================
+# L12: Pre-existing fixtures refusal - preflight must not modify existing data
+# =========================================================================
+L12_preflight_refusal() {
+    echo "=== L12: Preflight refusal with pre-existing fixtures ==="
+
+    # Create pre-existing fixtures that tests would normally create
+    local manifest="/var/lib/kyocera-gdi-mfp/manifest"
+    local page_bin="/usr/local/kyocera/scanner/page.bin"
+
+    mkdir -p /var/lib/kyocera-gdi-mfp
+    echo "pre-existing manifest" >"$manifest"
+    local manifest_sha_before
+    manifest_sha_before="$(sha256sum "$manifest")"
+
+    mkdir -p /usr/local/kyocera/scanner
+    echo "pre-existing scan data" >"$page_bin"
+    local page_sha_before
+    page_sha_before="$(sha256sum "$page_bin")"
+
+    local kyocera_before lib_before
+    kyocera_before="$(find /usr/local/kyocera -type f -exec sha256sum {} \; 2>/dev/null | sort || true)"
+    lib_before="$(find /var/lib/kyocera-gdi-mfp -type f -exec sha256sum {} \; 2>/dev/null | sort || true)"
+
+    # Run preflight directly - it should refuse
+    set +e
+    preflight >"$tmp/preflight.log" 2>&1
+    local rc=$?
+    set -e
+
+    [ "$rc" != 0 ] || fail "L12: preflight did not refuse with pre-existing fixtures"
+    grep -q "already exists" "$tmp/preflight.log" ||
+        fail "L12: preflight refusal message not found: $(cat "$tmp/preflight.log")"
+
+    # Fixtures must be completely unchanged
+    [ "$(sha256sum "$manifest")" = "$manifest_sha_before" ] ||
+        fail "L12: preflight modified pre-existing manifest"
+    [ "$(sha256sum "$page_bin")" = "$page_sha_before" ] ||
+        fail "L12: preflight modified pre-existing page.bin"
+
+    # System directories unchanged
+    local kyocera_after lib_after
+    kyocera_after="$(find /usr/local/kyocera -type f -exec sha256sum {} \; 2>/dev/null | sort || true)"
+    lib_after="$(find /var/lib/kyocera-gdi-mfp -type f -exec sha256sum {} \; 2>/dev/null | sort || true)"
+    [ "$kyocera_before" = "$kyocera_after" ] || fail "L12: /usr/local/kyocera modified by preflight"
+    [ "$lib_before" = "$lib_after" ] || fail "L12: /var/lib/kyocera-gdi-mfp modified by preflight"
+
+    # Clean up the pre-existing fixtures we created for this test
+    rm -f "$manifest" "$page_bin" 2>/dev/null || true
+    rmdir /var/lib/kyocera-gdi-mfp /usr/local/kyocera/scanner /usr/local/kyocera 2>/dev/null || true
+
+    ok "L12 passed: preflight refuses with pre-existing fixtures, data unchanged"
+}
+
+# =========================================================================
 # Main
 # =========================================================================
 echo "========================================="
-echo " Debian .deb lifecycle tests (L1-L11)"
+echo " Debian .deb lifecycle tests (L1-L12)"
 echo "========================================="
 
-# Ensure clean state (only test-created paths)
-dpkg --purge kyocera-gdi-mfp >/dev/null 2>&1 || true
+# Preflight: refuse if package installed or target paths already exist.
+# No system changes happen before this point.
+preflight
 
 L1_clean_install
 L2_upgrade
@@ -688,8 +890,9 @@ L8_scanner_user_data
 L9_failure_handling
 L10_refusal_outside_isolation
 L11_safety_gate_guarantees
+L12_preflight_refusal
 
 echo
 echo "========================================="
-echo " ALL LIFECYCLE TESTS PASSED (L1-L11)"
+echo " ALL LIFECYCLE TESTS PASSED (L1-L12)"
 echo "========================================="
