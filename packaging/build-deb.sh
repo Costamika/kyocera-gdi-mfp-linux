@@ -5,19 +5,21 @@
 # Kyocera's own binaries/PPDs are NOT bundled: postinst downloads them from
 # Kyocera's support portal (their licence forbids redistribution).
 #
-# Usage: ./packaging/build-deb.sh [version]
+# Usage: ./packaging/build-deb.sh [version] [output_dir]
 set -euo pipefail
 
 HERE="$(cd -- "$(dirname -- "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 ROOT="$(dirname "$HERE")"
 VERSION="${1:-$(sed -n '1s/.*(\([^)]*\)).*/\1/p' "$HERE/changelog" 2>/dev/null || echo 0.1.0-1)}"
+OUT_DIR="${2:-$ROOT/dist}"
 PKG=kyocera-gdi-mfp
-OUT="$ROOT/dist"
+OUT="$OUT_DIR"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
 echo "== $PKG $VERSION"
-rm -rf "$OUT"
+mkdir -p "$OUT"
+rm -f "$OUT/${PKG}_${VERSION}_$(dpkg --print-architecture).deb"
 mkdir -p "$STAGE/DEBIAN" "$STAGE/usr/bin" \
          "$STAGE/usr/share/$PKG" "$STAGE/usr/share/doc/$PKG" \
          "$STAGE/usr/share/bash-completion/completions"

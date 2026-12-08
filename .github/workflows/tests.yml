@@ -23,6 +23,17 @@ jobs:
       - name: --check tests
         run: bash tests/test_check.sh
 
+  lifecycle:
+    # Full .deb lifecycle integration tests in an isolated container.
+    # Installs real .deb packages with dpkg, tests L1-L9 scenarios.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: lifecycle tests
+        run: bash tests/test_lifecycle.sh
+
   lint:
     # Separate job so a test failure never hides lint results.
     runs-on: ubuntu-24.04
@@ -35,7 +46,7 @@ jobs:
           command -v shellcheck
           shellcheck --version
       - name: shellcheck (warning level)
-        run: shellcheck -S warning install.sh files/rastertokpsl tests/test_install.sh tests/test_wrapper.sh tests/test_packaging.sh tests/test_check.sh tools/verify-install.sh packaging/build-deb.sh
+        run: shellcheck -S warning install.sh files/rastertokpsl tests/test_install.sh tests/test_wrapper.sh tests/test_packaging.sh tests/test_check.sh tests/test_lifecycle.sh tools/verify-install.sh packaging/build-deb.sh
       - name: bash -n
         run: |
           bash -n install.sh
@@ -44,5 +55,6 @@ jobs:
           bash -n tests/test_wrapper.sh
           bash -n tests/test_packaging.sh
           bash -n tests/test_check.sh
+          bash -n tests/test_lifecycle.sh
           bash -n tools/verify-install.sh
           bash -n packaging/build-deb.sh
