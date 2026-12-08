@@ -1,9 +1,33 @@
 #!/usr/bin/env bash
-# Debian .deb lifecycle integration tests (L1-L9).
+# Debian .deb lifecycle integration tests (L1-L11).
 # Runs ONLY in an isolated CI container (GitHub Actions container: ubuntu-24.04).
 # Uses real dpkg for install/remove/purge/upgrade.
 # CUPS tools are stubbed - no real queues are touched.
 # Refuses to run outside an isolated environment.
+
+# --------------------------------------------------------------------------
+# P0 Safety: refuse to run outside an explicitly isolated environment.
+# Check happens BEFORE any system changes: before mktemp, trap, dpkg, rm -rf.
+# Requires BOTH:
+#   - KILCODE_LIFECYCLE_ISOLATED=1 (explicit opt-in from CI job)
+#   - Container environment indicators (/.dockerenv or /proc/1/cgroup)
+# A single env var is not sufficient proof of isolation.
+# --------------------------------------------------------------------------
+is_isolated() {
+    [ "${KILCODE_LIFECYCLE_ISOLATED:-}" = "1" ] || return 1
+    if [ -f /.dockerenv ]; then return 0; fi
+    if [ -r /proc/1/cgroup ]; then
+        grep -qE 'docker|containerd|kubepods' /proc/1/cgroup 2>/dev/null && return 0
+    fi
+    return 1
+}
+
+if ! is_isolated; then
+    echo "FAIL: lifecycle tests must only run in an isolated CI container" >&2
+    echo "  Requires KILCODE_LIFECYCLE_ISOLATED=1 AND container environment indicators" >&2
+    exit 1
+fi
+
 set -euo pipefail
 
 repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/.."
@@ -14,21 +38,21 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 ok() { echo "ok: $1"; }
 
 # --------------------------------------------------------------------------
-# P0 Safety: refuse to run outside an explicitly isolated environment.
-# Check happens BEFORE any system changes.
-# Required: KILCODE_LIFECYCLE_ISOLATED=1 (set by CI container job)
+# Track paths created by this test run for safe cleanup.
+# Only tracked paths are removed; pre-existing system data is never touched.
 # --------------------------------------------------------------------------
-if [ "${KILCODE_LIFECYCLE_ISOLATED:-}" != "1" ]; then
-    echo "FAIL: lifecycle tests must only run in an isolated CI container" >&2
-    echo "  Set KILCODE_LIFECYCLE_ISOLATED=1 to enable" >&2
-    exit 1
-fi
+TEST_FILES=()
+TEST_DIRS=()
+
+track_file() { TEST_FILES+=("$1"); }
+track_dir() { TEST_DIRS+=("$1"); }
 
 # --------------------------------------------------------------------------
 # Stubs: CUPS tools that never touch real queues.
 # --------------------------------------------------------------------------
 stubdir="$tmp/cups-stub"
 mkdir -p "$stubdir"
+track_dir "$stubdir"
 
 cat >"$stubdir/lpstat" <<'EOF'
 #!/bin/bash
@@ -38,6 +62,7 @@ case "$1" in
 *) exit 0 ;;
 esac
 EOF
+track_file "$stubdir/lpstat"
 
 cat >"$stubdir/lpadmin" <<'EOF'
 #!/bin/bash
@@ -50,11 +75,13 @@ fi
 grep -qxF -- "$2" "$QUEUES_FILE" || echo "$2" >>"$QUEUES_FILE"
 exit 0
 EOF
+track_file "$stubdir/lpadmin"
 
 cat >"$stubdir/lpinfo" <<'EOF'
 #!/bin/bash
 cat "${LPINFO_DEVICES:-/dev/null}"
 EOF
+track_file "$stubdir/lpinfo"
 
 chmod +x "$stubdir/lpstat" "$stubdir/lpadmin" "$stubdir/lpinfo"
 
@@ -69,11 +96,14 @@ export LPINFO="$stubdir/lpinfo"
 build_debs() {
     # Build v1 from the previous commit (93b7549) - real prior version
     mkdir -p "$tmp/v1-src"
+    track_dir "$tmp/v1-src"
     git -C "$repo" archive 93b7549 | tar -x -C "$tmp/v1-src"
     bash "$tmp/v1-src/packaging/build-deb.sh" 0.1.0-1 "$tmp/debs" >"$tmp/build-v1.log" 2>&1 ||
         fail "build v1 failed: $(cat "$tmp/build-v1.log")"
 
     # Build v2 from current commit
+    mkdir -p "$tmp/debs"
+    track_dir "$tmp/debs"
     bash "$repo/packaging/build-deb.sh" 0.1.0-2 "$tmp/debs" >"$tmp/build-v2.log" 2>&1 ||
         fail "build v2 failed: $(cat "$tmp/build-v2.log")"
 
@@ -138,6 +168,7 @@ run_uninstall() {
 setup_manifest() {
     local manifest="/var/lib/kyocera-gdi-mfp/manifest"
     mkdir -p /var/lib/kyocera-gdi-mfp
+    track_dir /var/lib/kyocera-gdi-mfp
     cat >"$manifest" <<'MANIFEST'
 # kyocera-gdi-mfp manifest v3
 backup	backup-20260101-000000-000000000
@@ -148,10 +179,13 @@ link	/etc/sane.d/kyocera.conf	vendor-binary
 replaced	/etc/udev/rules.d/60-kyocera-gdi-mfp.rules	b0001	?	?
 queue	Kyocera_FS-1120MFP
 MANIFEST
+    track_file "$manifest"
 
     # Create backup file referenced by replaced record
     mkdir -p /var/lib/kyocera-gdi-mfp/backup-20260101-000000-000000000
+    track_dir /var/lib/kyocera-gdi-mfp/backup-20260101-000000-000000000
     echo "backup-data" > /var/lib/kyocera-gdi-mfp/backup-20260101-000000-000000000/b0001
+    track_file /var/lib/kyocera-gdi-mfp/backup-20260101-000000-000000000/b0001
 
     ok "manifest created with all record types"
 }
@@ -162,17 +196,25 @@ MANIFEST
 # --------------------------------------------------------------------------
 setup_user_data() {
     # User scan data in /usr/local/kyocera/scanner (test-created)
+    [ -d /usr/local/kyocera/scanner ] || track_dir /usr/local/kyocera/scanner
     mkdir -p /usr/local/kyocera/scanner
     echo "user-scan-page-1" > /usr/local/kyocera/scanner/page.bin
+    track_file /usr/local/kyocera/scanner/page.bin
     echo "user-settings" > /usr/local/kyocera/scanner/settings.ini
+    track_file /usr/local/kyocera/scanner/settings.ini
+
+    [ -d /usr/local/kyocera/other-package ] || track_dir /usr/local/kyocera/other-package
     mkdir -p /usr/local/kyocera/other-package
     echo "other-package-data" > /usr/local/kyocera/other-package/data.txt
+    track_file /usr/local/kyocera/other-package/data.txt
 
     # Foreign CUPS queues (not owned by installer)
     export QUEUES_FILE="$tmp/queues"
     export CUPS_LOG="$tmp/cups-log"
     : >"$QUEUES_FILE"
+    track_file "$QUEUES_FILE"
     : >"$CUPS_LOG"
+    track_file "$CUPS_LOG"
     printf '%s\n' Kyocera_FS-1120MFP Kyocera_OfficeColor Kyocera_Mine >"$QUEUES_FILE"
 
     ok "user data and foreign queues created"
@@ -189,12 +231,25 @@ snapshot_user_data() {
 # Cleanup: remove only test-created artifacts, never pre-existing system data.
 # --------------------------------------------------------------------------
 cleanup() {
-    dpkg --purge kyocera-gdi-mfp >/dev/null 2>&1 || true
+    # Purge package if installed (dpkg handles its own file removal safely)
+    if dpkg -s kyocera-gdi-mfp >/dev/null 2>&1; then
+        dpkg --purge kyocera-gdi-mfp >/dev/null 2>&1 || true
+    fi
+    # Remove test-created files only
+    if [ "${#TEST_FILES[@]}" -gt 0 ]; then
+        for f in "${TEST_FILES[@]}"; do
+            [ -f "$f" ] && rm -f "$f" 2>/dev/null || true
+        done
+    fi
+    # Remove test-created directories (reverse order, rmdir best effort)
+    if [ "${#TEST_DIRS[@]}" -gt 0 ]; then
+        for ((i = ${#TEST_DIRS[@]} - 1; i >= 0; i--)); do
+            d="${TEST_DIRS[$i]}"
+            [ -d "$d" ] && rmdir "$d" 2>/dev/null || true
+        done
+    fi
+    # Remove temp directory (ours, safe)
     rm -rf "$tmp" 2>/dev/null || true
-    # Only remove test-created directories under /usr/local/kyocera
-    rm -rf /usr/local/kyocera/scanner /usr/local/kyocera/other-package \
-           /usr/local/kyocera/other-app 2>/dev/null || true
-    rm -rf /var/lib/kyocera-gdi-mfp 2>/dev/null || true
 }
 
 # =========================================================================
@@ -451,12 +506,19 @@ L8_scanner_user_data() {
 
     # Create various user data files
     mkdir -p /usr/local/kyocera/scanner/deep/nested
+    track_dir /usr/local/kyocera/scanner/deep/nested
     echo "scan-data-1" > /usr/local/kyocera/scanner/page_001.bin
+    track_file /usr/local/kyocera/scanner/page_001.bin
     echo "scan-data-2" > /usr/local/kyocera/scanner/page_002.bin
+    track_file /usr/local/kyocera/scanner/page_002.bin
     echo "scan-data-3" > /usr/local/kyocera/scanner/deep/nested/page_003.bin
+    track_file /usr/local/kyocera/scanner/deep/nested/page_003.bin
     echo "user-config" > /usr/local/kyocera/scanner/settings.ini
+    track_file /usr/local/kyocera/scanner/settings.ini
     mkdir -p /usr/local/kyocera/other-app
+    track_dir /usr/local/kyocera/other-app
     echo "other-app-data" > /usr/local/kyocera/other-app/data.txt
+    track_file /usr/local/kyocera/other-app/data.txt
 
     # Record SHA256 checksums before purge
     local before
@@ -548,10 +610,68 @@ L10_refusal_outside_isolation() {
 }
 
 # =========================================================================
+# L11: Safety gate guarantees - no side effects on refusal
+# =========================================================================
+L11_safety_gate_guarantees() {
+    echo "=== L11: Safety gate guarantees ==="
+
+    # Create a fake dpkg that logs invocations
+    local fakebindir="$tmp/fake-bin"
+    mkdir -p "$fakebindir"
+    track_dir "$fakebindir"
+    local dpkg_log="$tmp/dpkg-calls.log"
+    : >"$dpkg_log"
+    track_file "$dpkg_log"
+    cat >"$fakebindir/dpkg" <<'EOF'
+#!/bin/bash
+echo "$@" >>"$DPKG_CALL_LOG"
+exit 0
+EOF
+    track_file "$fakebindir/dpkg"
+    chmod +x "$fakebindir/dpkg"
+
+    # Record system state before
+    local kyocera_before lib_before tmp_before
+    kyocera_before="$(find /usr/local/kyocera -type f -exec sha256sum {} \; 2>/dev/null | sort || true)"
+    lib_before="$(find /var/lib/kyocera-gdi-mfp -type f -exec sha256sum {} \; 2>/dev/null | sort || true)"
+    tmp_before="$(ls -A /tmp 2>/dev/null | sort || true)"
+
+    # Run nested script without isolation flag
+    export DPKG_CALL_LOG="$dpkg_log"
+    set +e
+    env -u KILCODE_LIFECYCLE_ISOLATED \
+        PATH="$fakebindir:$PATH" \
+        bash "$repo/tests/test_lifecycle.sh" >"$tmp/safety-gate.log" 2>&1
+    local rc=$?
+    set -e
+
+    # Must refuse
+    [ "$rc" != 0 ] || fail "L11: script did not refuse outside isolation"
+
+    # dpkg must not have been called
+    [ ! -s "$dpkg_log" ] || fail "L11: dpkg was called during refusal: $(cat "$dpkg_log")"
+
+    # Refusal message present
+    grep -q "must only run in an isolated CI container" "$tmp/safety-gate.log" ||
+        fail "L11: refusal message not found"
+
+    # System directories unchanged
+    local kyocera_after lib_after tmp_after
+    kyocera_after="$(find /usr/local/kyocera -type f -exec sha256sum {} \; 2>/dev/null | sort || true)"
+    lib_after="$(find /var/lib/kyocera-gdi-mfp -type f -exec sha256sum {} \; 2>/dev/null | sort || true)"
+    tmp_after="$(ls -A /tmp 2>/dev/null | sort || true)"
+    [ "$kyocera_before" = "$kyocera_after" ] || fail "L11: /usr/local/kyocera modified during refusal"
+    [ "$lib_before" = "$lib_after" ] || fail "L11: /var/lib/kyocera-gdi-mfp modified during refusal"
+    [ "$tmp_before" = "$tmp_after" ] || fail "L11: temp resources created during refusal"
+
+    ok "L11 passed: safety gate guarantees verified"
+}
+
+# =========================================================================
 # Main
 # =========================================================================
 echo "========================================="
-echo " Debian .deb lifecycle tests (L1-L10)"
+echo " Debian .deb lifecycle tests (L1-L11)"
 echo "========================================="
 
 # Ensure clean state (only test-created paths)
@@ -567,8 +687,9 @@ L7_foreign_queues
 L8_scanner_user_data
 L9_failure_handling
 L10_refusal_outside_isolation
+L11_safety_gate_guarantees
 
 echo
 echo "========================================="
-echo " ALL LIFECYCLE TESTS PASSED (L1-L10)"
+echo " ALL LIFECYCLE TESTS PASSED (L1-L11)"
 echo "========================================="

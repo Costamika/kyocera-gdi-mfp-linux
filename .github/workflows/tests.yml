@@ -25,7 +25,7 @@ jobs:
 
   lifecycle:
     # Full .deb lifecycle integration tests in an isolated container.
-    # Installs real .deb packages with dpkg, tests L1-L10 scenarios.
+    # Installs real .deb packages with dpkg, tests L1-L11 scenarios.
     # Runs inside ubuntu:24.04 container so dpkg operations never affect
     # the GitHub Actions runner host.
     runs-on: ubuntu-24.04
@@ -34,12 +34,17 @@ jobs:
       KILCODE_LIFECYCLE_ISOLATED: "1"
       DEBIAN_FRONTEND: noninteractive
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - name: install dependencies
         run: |
           apt-get update -qq && apt-get install -y -qq dpkg git ca-certificates >/dev/null 2>&1
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: verify git repository and commits
+        run: |
+          git rev-parse --is-inside-work-tree
+          git cat-file -e 93b7549^{commit}
+          git archive 93b7549 | tar -t >/dev/null
       - name: lifecycle tests
         run: bash tests/test_lifecycle.sh
 
