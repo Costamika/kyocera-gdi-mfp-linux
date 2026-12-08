@@ -30,7 +30,7 @@ Version: $VERSION
 Section: admin
 Priority: optional
 Architecture: $(dpkg --print-architecture)
-Depends: cups, cups-client, curl, unzip, ca-certificates, ghostscript
+Depends: cups, cups-client, curl, unzip, ca-certificates, ghostscript, libsane-common, udev
 Recommends: sane-utils
 Maintainer: Costa <costa@localhost>
 Homepage: https://github.com/Costamika/kyocera-gdi-mfp-linux
@@ -77,19 +77,66 @@ EOF
 cat >"$STAGE/DEBIAN/prerm" <<'EOF'
 #!/bin/sh
 set -e
-if [ "$1" = remove ]; then
-    for q in $(lpstat -p 2>/dev/null | awk '/^printer Kyocera_/ {print $2}'); do
-        lpadmin -x "$q" || true
-    done
-fi
+
+# prerm never removes CUPS queues by name or prefix: a queue named
+# Kyocera_* may belong to the user or to another package, and removing it
+# would destroy data this package does not own.
+#
+# Queue removal is delegated to the installer's own manifest-based uninstall
+# (install.sh --uninstall), which removes only queues it created and recorded
+# in /var/lib/kyocera-gdi-mfp/manifest.  prerm only acts on package removal,
+# never on upgrade/deconfigure, so an upgrade never breaks a working queue.
+
+MANIFEST="/var/lib/kyocera-gdi-mfp/manifest"
+
+case "$1" in
+    remove)
+        # Remove only queues the installer recorded as its own.  If the
+        # manifest is missing or unreadable, or CUPS is not available, nothing
+        # is removed: an unowned queue is always kept.
+        if [ -f "$MANIFEST" ] && command -v lpadmin >/dev/null 2>&1 \
+           && command -v lpstat >/dev/null 2>&1; then
+            awk -F'\t' '$1 == "queue" { print $2 }' "$MANIFEST" | while IFS= read -r q; do
+                [ -n "$q" ] || continue
+                if lpstat -p "$q" >/dev/null 2>&1; then
+                    lpadmin -x "$q" >/dev/null 2>&1 || true
+                fi
+            done
+        fi
+        ;;
+    upgrade|deconfigure|failed-upgrade|abort-install|abort-upgrade|disappear)
+        # Keep every queue during upgrade/deconfigure: the new package version
+        # reconfigures or re-creates queues itself.  Removing them here would
+        # break an in-progress upgrade.
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+
 exit 0
 EOF
 cat >"$STAGE/DEBIAN/postrm" <<'EOF'
 #!/bin/sh
 set -e
-if [ "$1" = purge ]; then
-    rm -rf /usr/local/kyocera
-fi
+
+# postrm purge never deletes /usr/local/kyocera: that directory holds user
+# scan data (the vendor backend writes scanned pages there) and may contain
+# files from other packages.  The installer creates only the empty scanner
+# scratch directory below it, and uninstall already leaves user data in place.
+#
+# Nothing under /usr/local/kyocera is provably owned by this package without
+# the installer manifest, so purge removes nothing from it.  This is
+# idempotent: repeated remove/purge/upgrade calls are no-ops here.
+
+case "$1" in
+    remove|purge|upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+
 exit 0
 EOF
 chmod 0755 "$STAGE/DEBIAN/postinst" "$STAGE/DEBIAN/prerm" "$STAGE/DEBIAN/postrm"

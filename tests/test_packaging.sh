@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+# Debian maintainer script tests (prerm, postrm).
+# Builds the .deb, extracts prerm/postrm, and tests them with stub CUPS
+# tools and a fake filesystem.  No real queues, no system changes, no root.
+set -euo pipefail
+
+here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+repo="$(dirname -- "$here")"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+fail() { echo "FAIL: $1" >&2; exit 1; }
+
+# --------------------------------------------------------------------------
+# Build the .deb and extract the maintainer scripts.
+# --------------------------------------------------------------------------
+bash "$repo/packaging/build-deb.sh" 0.1.0-test >"$tmp/build.log" 2>&1 ||
+    fail "build-deb.sh failed: $(cat "$tmp/build.log")"
+
+deb_file="$repo/dist/kyocera-gdi-mfp_0.1.0-test_amd64.deb"
+[ -f "$deb_file" ] || fail "deb not built: $deb_file"
+
+mkdir -p "$tmp/scripts"
+dpkg-deb -e "$deb_file" "$tmp/scripts" >/dev/null 2>&1 ||
+    fail "could not extract maintainer scripts from $deb_file"
+
+prerm_src="$tmp/scripts/prerm"
+postrm_src="$tmp/scripts/postrm"
+[ -x "$prerm_src" ] || fail "prerm not extracted"
+[ -x "$postrm_src" ] || fail "postrm not extracted"
+
+# prerm hardcodes /var/lib/kyocera-gdi-mfp/manifest.  For tests we create a
+# copy with the manifest path redirected into our test root.
+make_prerm() { # test_root -> path to a prerm copy with redirected manifest
+    local root="$1" out="$tmp/prerm-test-$$-$RANDOM.sh"
+    sed "s#/var/lib/kyocera-gdi-mfp/manifest#$root/var/lib/kyocera-gdi-mfp/manifest#" "$prerm_src" >"$out"
+    printf '%s\n' "$out"
+}
+
+# --------------------------------------------------------------------------
+# CUPS stubs: lpstat/lpadmin keep a queue list in $QUEUES_FILE, log calls
+# to $CUPS_LOG.  lpinfo just prints a device file.
+# --------------------------------------------------------------------------
+setup_cups_stubs() { # bindir queues_file cups_log
+    local bindir="$1" qfile="$2" clog="$3"
+    mkdir -p "$bindir"
+    : >"$qfile"; : >"$clog"
+    cat >"$bindir/lpstat" <<'EOF'
+#!/bin/bash
+case "$1" in
+-r) echo "scheduler is running"; exit 0 ;;
+-p) if [ -n "${2:-}" ] && grep -qxF -- "$2" "$QUEUES_FILE"; then echo "printer $2 is idle."; exit 0; fi; exit 1 ;;
+*) exit 0 ;;
+esac
+EOF
+    cat >"$bindir/lpadmin" <<'EOF'
+#!/bin/bash
+echo "$*" >>"$CUPS_LOG"
+if [ "$1" = -x ]; then
+    grep -vxF -- "$2" "$QUEUES_FILE" >"$QUEUES_FILE.new" || true
+    mv "$QUEUES_FILE.new" "$QUEUES_FILE"
+    exit 0
+fi
+grep -qxF -- "$2" "$QUEUES_FILE" || echo "$2" >>"$QUEUES_FILE"
+exit 0
+EOF
+    cat >"$bindir/lpinfo" <<'EOF'
+#!/bin/bash
+cat "${LPINFO_DEVICES:-/dev/null}"
+EOF
+    chmod +x "$bindir/lpstat" "$bindir/lpadmin" "$bindir/lpinfo"
+}
+
+# --------------------------------------------------------------------------
+# Test root: a fake filesystem root for prerm/postrm to operate on.
+# --------------------------------------------------------------------------
+mkroot() { # name
+    local r="$tmp/root-$1"
+    rm -rf "$r"; mkdir -p "$r"
+    mkdir -p "$r/var/lib/kyocera-gdi-mfp" "$r/usr/local/kyocera/scanner"
+    printf '%s\n' "$r"
+}
+
+# =========================================================================
+# prerm tests
+# =========================================================================
+
+# P1: Foreign queue Kyocera_Office is preserved (not removed by prefix).
+r="$(mkroot p1)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'queue	Kyocera_FS-1120MFP' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p1"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP Kyocera_Office Kyocera_Scanner >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log" CUPS_RUNNING=1
+export PATH="$c/bin:$PATH" LPSTAT="$c/lpstat" LPADMIN="$c/lpadmin" LPINFO="$c/lpinfo"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed: $(cat "$tmp/out.log")"
+if grep -qx Kyocera_Office "$c/queues"; then
+    echo "ok P1: Kyocera_Office preserved"
+else
+    fail "P1: Kyocera_Office removed by prefix match"
+fi
+if grep -qx Kyocera_Scanner "$c/queues"; then
+    echo "ok P1: Kyocera_Scanner preserved"
+else
+    fail "P1: Kyocera_Scanner removed by prefix match"
+fi
+if grep -qx Kyocera_FS-1120MFP "$c/queues"; then
+    fail "P1: owned queue Kyocera_FS-1120MFP should have been removed"
+else
+    echo "ok P1: owned queue Kyocera_FS-1120MFP removed"
+fi
+
+# P2: Similar name without ownership is preserved (e.g. Kyocera_OfficeJet).
+r="$(mkroot p2)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'queue	Kyocera_FS-1120MFP' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p2"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP Kyocera_OfficeJet >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed: $(cat "$tmp/out.log")"
+grep -qx Kyocera_OfficeJet "$c/queues" || fail "P2: Kyocera_OfficeJet removed (no ownership)"
+echo "ok P2: similarly-named but unowned queue Kyocera_OfficeJet preserved"
+
+# P3: No manifest -> no queues removed.
+r="$(mkroot p3)"
+c="$tmp/cups-p3"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP Kyocera_Office >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove without manifest failed: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P3: queue removed without manifest"
+grep -qx Kyocera_Office "$c/queues" || fail "P3: foreign queue removed without manifest"
+echo "ok P3: no manifest, no queues removed"
+
+# P4: Idempotent - second remove call is a no-op.
+r="$(mkroot p4)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'queue	Kyocera_FS-1120MFP' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p4"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1120MFP >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out1.log" 2>&1 || true
+log1="$(cat "$c/log")"
+sh "$(make_prerm "$r")" remove >"$tmp/out2.log" 2>&1 || true
+log2="$(cat "$c/log")"
+[ "$log1" = "$log2" ] || fail "P4: second prerm remove changed CUPS log ($log1 vs $log2)"
+grep -qx Kyocera_FS-1120MFP "$c/queues" && fail "P4: queue still present after first remove (should be gone)"
+echo "ok P4: prerm remove is idempotent"
+
+# P5: upgrade/deconfigure do not touch queues.
+for op in upgrade deconfigure failed-upgrade abort-install abort-upgrade disappear; do
+    r="$(mkroot p5-$op)"
+    printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+        $'queue	Kyocera_FS-1120MFP' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+    c="$tmp/cups-p5-$op"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+    printf '%s\n' Kyocera_FS-1120MFP Kyocera_Office >"$c/queues"
+    export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+    export PATH="$c/bin:$PATH"
+    sh "$(make_prerm "$r")" "$op" >"$tmp/out.log" 2>&1 ||
+        fail "prerm $op failed: $(cat "$tmp/out.log")"
+    grep -qx Kyocera_FS-1120MFP "$c/queues" || fail "P5 ($op): queue removed during $op"
+    grep -qx Kyocera_Office "$c/queues" || fail "P5 ($op): foreign queue removed during $op"
+    [ ! -s "$c/log" ] || fail "P5 ($op): CUPS was changed during $op: $(cat "$c/log")"
+done
+echo "ok P5: upgrade/deconfigure do not touch queues"
+
+# P6: prerm removes only manifest-recorded queues even with CUPS running.
+r="$(mkroot p6)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'queue	Kyocera_FS-1025MFP' \
+    $'queue	Kyocera_FS-1120MFP' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p6"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_FS-1025MFP Kyocera_FS-1120MFP Kyocera_FS-1320MFP >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed: $(cat "$tmp/out.log")"
+grep -qx Kyocera_FS-1320MFP "$c/queues" || fail "P6: unlisted queue Kyocera_FS-1320MFP removed"
+[ "$(grep -c -- '-x' "$c/log")" = 2 ] || fail "P6: expected 2 lpadmin -x calls, got: $(cat "$c/log")"
+echo "ok P6: only manifest-recorded queues removed"
+
+# P7: prerm does not remove queues by name or prefix alone.
+r="$(mkroot p7)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p7"; setup_cups_stubs "$c/bin" "$c/queues" "$c/log"
+printf '%s\n' Kyocera_Office Kyocera_Scanner Kyocera_FS-1120MFP >"$c/queues"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed: $(cat "$tmp/out.log")"
+[ "$(wc -l <"$c/queues")" = 3 ] || fail "P7: queues changed with empty manifest"
+[ ! -s "$c/log" ] || fail "P7: CUPS changed with empty manifest: $(cat "$c/log")"
+echo "ok P7: empty manifest removes nothing"
+
+# P8: prerm tolerates missing CUPS tools.
+r="$(mkroot p8)"
+printf '%s\n' '# kyocera-gdi-mfp manifest v3' \
+    $'queue	Kyocera_FS-1120MFP' >"$r/var/lib/kyocera-gdi-mfp/manifest"
+c="$tmp/cups-p8"; mkdir -p "$c/bin"
+: >"$c/queues"; : >"$c/log"
+cat >"$c/bin/lpstat" <<'EOF'
+#!/bin/bash
+exit 1
+EOF
+chmod +x "$c/bin/lpstat"
+export QUEUES_FILE="$c/queues" CUPS_LOG="$c/log"
+export PATH="$c/bin:$PATH"
+sh "$(make_prerm "$r")" remove >"$tmp/out.log" 2>&1 ||
+    fail "prerm remove failed without lpadmin: $(cat "$tmp/out.log")"
+echo "ok P8: prerm tolerates missing CUPS tools"
+
+# =========================================================================
+# postrm tests
+# =========================================================================
+
+# R1: postrm purge does not delete /usr/local/kyocera or its contents.
+r="$(mkroot r1)"
+printf 'user-scan-data\n' >"$r/usr/local/kyocera/scanner/page.bin"
+printf 'user-config\n' >"$r/usr/local/kyocera/scanner/settings.ini"
+mkdir -p "$r/usr/local/kyocera/other"
+printf 'other-package data\n' >"$r/usr/local/kyocera/other/data.txt"
+export PATH=/nonexistent:$PATH
+sh "$postrm_src" purge >"$tmp/out.log" 2>&1 || fail "postrm purge failed: $(cat "$tmp/out.log")"
+[ -f "$r/usr/local/kyocera/scanner/page.bin" ] || fail "R1: user scan deleted on purge"
+[ "$(cat "$r/usr/local/kyocera/scanner/page.bin")" = "user-scan-data" ] || fail "R1: scan data modified"
+[ -f "$r/usr/local/kyocera/scanner/settings.ini" ] || fail "R1: settings deleted on purge"
+[ -f "$r/usr/local/kyocera/other/data.txt" ] || fail "R1: other package data deleted on purge"
+[ -d "$r/usr/local/kyocera" ] || fail "R1: /usr/local/kyocera directory removed on purge"
+echo "ok R1: postrm purge preserves /usr/local/kyocera and user data"
+
+# R2: postrm remove is a no-op (does not touch kyocera tree).
+r="$(mkroot r2)"
+printf 'user-scan-data\n' >"$r/usr/local/kyocera/scanner/page.bin"
+sh "$postrm_src" remove >"$tmp/out.log" 2>&1 || fail "postrm remove failed: $(cat "$tmp/out.log")"
+[ -f "$r/usr/local/kyocera/scanner/page.bin" ] || fail "R2: scan data removed on remove"
+echo "ok R2: postrm remove is a no-op for /usr/local/kyocera"
+
+# R3: postrm is idempotent - repeated purge/remove calls have no effect.
+r="$(mkroot r3)"
+printf 'user-scan-data\n' >"$r/usr/local/kyocera/scanner/page.bin"
+sh "$postrm_src" purge >"$tmp/out1.log" 2>&1 || true
+s1="$(find "$r/usr/local/kyocera" -type f | sort)"
+sh "$postrm_src" purge >"$tmp/out2.log" 2>&1 || true
+s2="$(find "$r/usr/local/kyocera" -type f | sort)"
+[ "$s1" = "$s2" ] || fail "R3: repeated purge changed the filesystem"
+echo "ok R3: postrm purge is idempotent"
+
+# R4: postrm upgrade does not touch queues or data.
+r="$(mkroot r4)"
+printf 'user-scan-data\n' >"$r/usr/local/kyocera/scanner/page.bin"
+sh "$postrm_src" upgrade 0.1.0-test >"$tmp/out.log" 2>&1 || fail "postrm upgrade failed: $(cat "$tmp/out.log")"
+[ -f "$r/usr/local/kyocera/scanner/page.bin" ] || fail "R4: scan data removed on upgrade"
+echo "ok R4: postrm upgrade preserves data"
+
+# R5: postrm does not delete /usr/local/kyocera recursively under any call.
+for op in purge remove upgrade failed-upgrade disappear; do
+    r="$(mkroot r5-$op)"
+    mkdir -p "$r/usr/local/kyocera/scanner/deep/nested"
+    printf 'precious\n' >"$r/usr/local/kyocera/scanner/deep/nested/scan.bin"
+    sh "$postrm_src" "$op" >"$tmp/out.log" 2>&1 || fail "postrm $op failed: $(cat "$tmp/out.log")"
+    [ -f "$r/usr/local/kyocera/scanner/deep/nested/scan.bin" ] || fail "R5 ($op): nested scan data deleted"
+done
+echo "ok R5: postrm never deletes /usr/local/kyocera recursively"
+
+echo
+echo "OK: packaging tests passed"

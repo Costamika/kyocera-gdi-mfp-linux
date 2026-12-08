@@ -58,11 +58,50 @@ Options:
 sudo ./install.sh --print-only   # skip the SANE driver, udev rule and scanner setup
 sudo ./install.sh --yes          # non-interactive (skip the confirmation prompt)
 sudo ./install.sh --uninstall    # remove the queue and files recorded in the manifest
+sudo ./install.sh --check        # read-only pre-install verification (no system changes)
 ```
 
 Requirements: `cups`, `cups-client`, `curl`, `unzip`, `ghostscript`
 (`cups-filters` converts documents to CUPS raster). The vendor drivers are
 32/64-bit x86 only; other architectures are rejected before downloading.
+
+### Pre-install check: `install.sh --check`
+
+Before installing, you can verify that the system is ready without making
+any changes:
+
+```bash
+./install.sh --check
+```
+
+`--check` is fully read-only: it downloads nothing, creates no files or
+directories, does not touch CUPS/SANE, does not write or modify the manifest,
+and leaves all existing files, permissions and owners untouched. It checks:
+
+* OS / distro version (Ubuntu 24.04 or Linux Mint 22.3 expected)
+* Architecture (x86 only — the vendor drivers are x86 binaries)
+* Required commands (`curl`, `unzip`, `sha256sum`, `dpkg-deb`, `tar`)
+* CUPS tools and scheduler (`lpstat`, `lpadmin`, `lpinfo`)
+* SANE backend (`scanimage`, `dll.conf`)
+* Required directories (`/usr/local/kyocera`, `/var/lib/kyocera-gdi-mfp`)
+* Potential conflicts (existing manifest, existing CUPS queues)
+
+It prints one of three results:
+
+| Result | Meaning | Exit code |
+|--------|---------|-----------|
+| `READY` | All checks passed | 0 |
+| `READY WITH WARNINGS` | Non-critical issues (e.g. CUPS not running) | 0 |
+| `NOT READY` | Critical errors (e.g. missing command, unsupported arch) | non-zero |
+
+`--check` can be run as a non-root user. It completes before any
+installation actions, so it is safe to run on a production system.
+
+**`--check` vs `tools/verify-install.sh`:** `--check` is a pre-install
+readiness check (no system changes, no printer needed). `verify-install.sh`
+is a post-install health check that optionally sends a print or scan job and
+inspects the running system.
+
 
 The installer records every file it creates in
 `/var/lib/kyocera-gdi-mfp/manifest`. `--uninstall` removes only those files, restores
@@ -76,6 +115,28 @@ A file that already equals the one being installed (or an earlier release of
 this wrapper) is not backed up, so uninstall never restores our own old copies.
 Installer state lives in `/var/lib/kyocera-gdi-mfp/`, separate from the scanner
 scratch directory.
+
+### Removal: what is preserved
+
+`--uninstall` removes only files recorded in the manifest.  It restores
+config files it overwrote from their backups, and leaves non-empty directories
+(such as the scanner scratch directory with user scans) in place.  A file
+that changed after installation is copied to
+`/var/lib/kyocera-gdi-mfp/conflicts/` and left in place; uninstall exits with
+status 3 and can be re-run after the conflict is resolved.
+
+When installed as a Debian package:
+
+* `prerm remove` removes only CUPS queues that the installer recorded as its
+  own in the manifest.  Queues created by the user or by other software
+  (even if named `Kyocera_*`) are never removed by prefix or name alone.
+  During `upgrade`/`deconfigure` no queues are touched at all, so an upgrade
+  never breaks a working queue.
+* `postrm purge` never deletes `/usr/local/kyocera`.  User scan data and
+  files from other packages under that directory are preserved.  Nothing
+  under `/usr/local/kyocera` is provably owned by this package, so purge
+  removes nothing from it.
+
 
 ## Use
 
@@ -140,6 +201,8 @@ install.sh                 installer / uninstaller
 files/rastertokpsl         title-sanitizing wrapper around the vendor filter
 tests/test_wrapper.sh      wrapper tests (no printer needed)
 tests/test_install.sh      install/uninstall tests using STAGE_ROOT (no printer needed)
+tests/test_packaging.sh    Debian prerm/postrm ownership tests (stubbed CUPS)
+tests/test_check.sh        install.sh --check read-only tests
 tools/verify-install.sh    health check of an installed system (read-only; --print-test, --scan-test opt-in)
 ```
 

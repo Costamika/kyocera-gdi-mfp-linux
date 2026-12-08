@@ -16,6 +16,7 @@
 #   sudo ./install.sh --print-only    # skip the SANE scanner driver
 #   sudo ./install.sh --yes           # non-interactive
 #   sudo ./install.sh --uninstall     # remove everything this script added
+#   sudo ./install.sh --check         # read-only pre-install verification
 set -euo pipefail
 
 PRINT_ZIP_URL="${PRINT_ZIP_URL:-https://www.kyoceradocumentsolutions.eu/content/dam/download-center-cf/eu/drivers/all/LinuxDrv_1_1203_FS_1x2xMFP_zip.download.zip}"
@@ -634,6 +635,138 @@ uninstall_queues() {
 }
 
 # --------------------------------------------------------------------------
+# --check: read-only pre-install verification.  Nothing is downloaded,
+# created, modified or removed.  Prints a ready / warnings / errors summary
+# and exits with a non-zero status on critical errors.
+# --------------------------------------------------------------------------
+do_check() {
+    local errors=0 warnings=0 osrel machine pretty version bin d dp mf q
+    osrel="${ROOT:-}/etc/os-release"
+
+    echo "== install.sh --check: read-only pre-install verification"
+    echo
+
+    # --- OS / distro version ----------------------------------------------
+    if [ -f "$osrel" ]; then
+        pretty="$(sed -n 's/^PRETTY_NAME="\(.*\)"$/\1/p' "$osrel" | head -1)"
+        version="$(sed -n 's/^VERSION_ID="\(.*\)"$/\1/p' "$osrel" | head -1)"
+        case "${version}${pretty}" in
+            *24.04*|*22.3*)
+                echo "  [ok] OS: ${pretty:-$(cat "$osrel" | head -1)}"
+                ;;
+            *)
+                echo "  [warn] OS: ${pretty:-unknown} (untested; expected Ubuntu 24.04 or Linux Mint 22.3)"
+                warnings=$((warnings + 1))
+                ;;
+        esac
+    else
+        echo "  [warn] cannot read $osrel: OS version unknown"
+        warnings=$((warnings + 1))
+    fi
+
+    # --- Architecture ------------------------------------------------------
+    machine="$(uname -m)"
+    case "$machine" in
+    i386 | i486 | i586 | i686 | x86_64)
+        echo "  [ok] architecture: $machine (x86)"
+        ;;
+    *)
+        echo "  [error] unsupported architecture: $machine (the Kyocera vendor drivers are x86 only)"
+        errors=$((errors + 1))
+        ;;
+    esac
+
+    # --- Required commands -------------------------------------------------
+    for bin in curl unzip sha256sum dpkg-deb tar; do
+        if command -v "$bin" >/dev/null 2>&1; then
+            echo "  [ok] command: $bin"
+        else
+            echo "  [error] missing command: $bin"
+            errors=$((errors + 1))
+        fi
+    done
+
+    # --- CUPS tools --------------------------------------------------------
+    for bin in lpstat lpadmin lpinfo; do
+        if command -v "$bin" >/dev/null 2>&1; then
+            echo "  [ok] CUPS command: $bin"
+        else
+            echo "  [error] missing CUPS command: $bin (install cups-client)"
+            errors=$((errors + 1))
+        fi
+    done
+
+    # --- CUPS scheduler ----------------------------------------------------
+    if command -v lpstat >/dev/null 2>&1; then
+        if lpstat -r 2>/dev/null | grep -qiE 'running|запущен'; then
+            echo "  [ok] CUPS scheduler is running"
+        else
+            echo "  [warn] CUPS scheduler is not running (queues cannot be created)"
+            warnings=$((warnings + 1))
+        fi
+    fi
+
+    # --- SANE --------------------------------------------------------------
+    if command -v scanimage >/dev/null 2>&1; then
+        echo "  [ok] command: scanimage"
+    else
+        echo "  [warn] scanimage not found (install sane-utils; needed for scanning)"
+        warnings=$((warnings + 1))
+    fi
+    if [ -f "${ROOT:-}/etc/sane.d/dll.conf" ]; then
+        if grep -qx 'kyocera' "${ROOT:-}/etc/sane.d/dll.conf" 2>/dev/null; then
+            echo "  [ok] dll.conf enables kyocera backend"
+        else
+            echo "  [warn] dll.conf does not list kyocera (scanner may not be detected)"
+            warnings=$((warnings + 1))
+        fi
+    else
+        echo "  [warn] ${ROOT:-}/etc/sane.d/dll.conf not found (install sane-utils)"
+        warnings=$((warnings + 1))
+    fi
+
+    # --- Directories -------------------------------------------------------
+    for d in /usr/local/kyocera /usr/local/kyocera/scanner /var/lib/kyocera-gdi-mfp; do
+        dp="${ROOT:-}$d"
+        if [ -d "$dp" ]; then
+            echo "  [ok] directory: $d"
+        else
+            echo "  [warn] directory missing: $d (will be created during install)"
+            warnings=$((warnings + 1))
+        fi
+    done
+
+    # --- Conflicts: existing manifest --------------------------------------
+    mf="${ROOT:-}/var/lib/kyocera-gdi-mfp/manifest"
+    if [ -f "$mf" ]; then
+        echo "  [warn] manifest already exists at $mf (re-installation; run --uninstall first if needed)"
+        warnings=$((warnings + 1))
+    fi
+
+    # --- Conflicts: existing CUPS queues -----------------------------------
+    if command -v lpstat >/dev/null 2>&1; then
+        while IFS= read -r q; do
+            [ -n "$q" ] || continue
+            echo "  [warn] CUPS queue already exists: $q (may conflict with installation)"
+            warnings=$((warnings + 1))
+        done < <(lpstat -p 2>/dev/null | awk '/^printer Kyocera_/ {print $2}' || true)
+    fi
+
+    # --- Summary -----------------------------------------------------------
+    echo
+    if [ "$errors" -gt 0 ]; then
+        echo "RESULT: NOT READY ($errors error(s), $warnings warning(s))"
+        return 1
+    elif [ "$warnings" -gt 0 ]; then
+        echo "RESULT: READY WITH WARNINGS ($warnings warning(s))"
+        return 0
+    else
+        echo "RESULT: READY"
+        return 0
+    fi
+}
+
+# --------------------------------------------------------------------------
 # Download helper: archives are fetched and checked before the system is
 # modified, so a failed check leaves nothing half-installed.
 # --------------------------------------------------------------------------
@@ -854,11 +987,13 @@ main() {
     PRINT_ONLY=0
     ASSUME_YES=0
     UNINSTALL=0
+    CHECK_MODE=0
     for arg in "$@"; do
         case "$arg" in
         --print-only) PRINT_ONLY=1 ;;
         --yes | -y) ASSUME_YES=1 ;;
         --uninstall) UNINSTALL=1 ;;
+        --check) CHECK_MODE=1 ;;
         -h | --help)
             sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
@@ -869,6 +1004,11 @@ main() {
             ;;
         esac
     done
+
+    if [ "$CHECK_MODE" = 1 ]; then
+        do_check
+        exit $?
+    fi
 
     if [ "$(id -u)" -ne 0 ] && [ -z "$ROOT" ]; then
         echo "run as root: sudo $0 $*" >&2

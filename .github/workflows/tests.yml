@@ -18,6 +18,10 @@ jobs:
         run: bash tests/test_wrapper.sh
       - name: installer tests
         run: bash tests/test_install.sh
+      - name: packaging tests
+        run: bash tests/test_packaging.sh
+      - name: --check tests
+        run: bash tests/test_check.sh
 
   lint:
     # Separate job so a test failure never hides lint results.
@@ -31,12 +35,14 @@ jobs:
           command -v shellcheck
           shellcheck --version
       - name: shellcheck (warning level)
-        run: shellcheck -S warning install.sh files/rastertokpsl tests/test_install.sh tests/test_wrapper.sh tools/verify-install.sh packaging/build-deb.sh
+        run: shellcheck -S warning install.sh files/rastertokpsl tests/test_install.sh tests/test_wrapper.sh tests/test_packaging.sh tests/test_check.sh tools/verify-install.sh packaging/build-deb.sh
       - name: bash -n
         run: |
           bash -n install.sh
           bash -n files/rastertokpsl
           bash -n tests/test_install.sh
           bash -n tests/test_wrapper.sh
+          bash -n tests/test_packaging.sh
+          bash -n tests/test_check.sh
           bash -n tools/verify-install.sh
           bash -n packaging/build-deb.sh
