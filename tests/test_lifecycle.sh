@@ -148,15 +148,14 @@ mkdir_tracked() { # path
     local path="$1"
     local component="" part
 
-    case "$path" in
-        /*) component="/" ;;
-        *) component="" ;;
-    esac
-
     IFS='/' read -ra parts <<< "$path"
     for part in "${parts[@]}"; do
         [ -z "$part" ] && continue
-        component="$component/$part"
+        if [ -z "$component" ]; then
+            component="/$part"
+        else
+            component="$component/$part"
+        fi
         if [ -L "$component" ]; then
             fail "refusing to follow symlink: $component"
         fi
