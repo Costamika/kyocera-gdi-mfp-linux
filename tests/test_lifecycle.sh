@@ -635,7 +635,7 @@ L6_modified_files() {
 backup	backup-20260101-000000-000000000
 dll	kyocera
 dir	/usr/local
-file	/usr/lib/cups/filter/rastertokpsl	?
+file	/usr/lib/cups/filter/rastertokpsl	a418314dc26da4a6350d1a21c8a1bb25ed76d7970466894cc0376261e17b9ccc
 link	/etc/sane.d/kyocera.conf	vendor-binary
 replaced	/etc/udev/rules.d/60-kyocera-gdi-mfp.rules	b0001	?	?
 queue	Kyocera_FS-1120MFP
@@ -702,6 +702,8 @@ MANIFEST
     local conflict_file
     conflict_file="$(find "$manifest_dir/conflicts" -name '*usr__lib__cups__filter__rastertokpsl-*' 2>/dev/null | head -1)"
     [ -n "$conflict_file" ] || fail "L6: modified file not found in conflicts directory"
+    # Verify conflict copy contains the modified content
+    grep -q "user-modified-content" "$conflict_file" || fail "L6: conflict copy does not contain modified content"
 
     # User data preserved
     [ -f "$scanner_dir/page.bin" ] || fail "L6: user scan data lost on uninstall with conflicts"
