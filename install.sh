@@ -1165,8 +1165,18 @@ main() {
             echo "warning: $ROOT/etc/sane.d/dll.conf not found; install sane-utils and re-run" >&2
         fi
 
-        ensure_dir 1770 "$SCANNER_DIR"
-        chown root:lp "$SCANNER_DIR" 2>/dev/null || true
+ensure_dir 1770 "$SCANNER_DIR"
+chown root:lp "$SCANNER_DIR" 2>/dev/null || true
+# Grant the invoking user write access to the scanner directory so the
+# vendor SANE backend (running as that user) can store scanned pages.
+# The directory stays 1770 root:lp for security; we add the user to the
+# lp group and set an ACL for immediate access without re-login.
+if [ -z "$ROOT" ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+    usermod -aG lp "$SUDO_USER" 2>/dev/null || true
+    if command -v setfacl >/dev/null 2>&1; then
+        setfacl -m "u:$SUDO_USER:rwX" "$SCANNER_DIR" 2>/dev/null || true
+    fi
+fi
         # The vendor backend writes each scanned page under SCANNER_DIR and does
         # not always delete it.  Purge leftovers daily.  Access is restricted to
         # the lp group, matching the udev rule for the scanner device.
@@ -1188,7 +1198,7 @@ main() {
         {
             echo '# Kyocera FS-10x0/11x0 GDI MFP: allow the active session to use the scanner.'
             for pid in $MODEL_PIDS; do
-                echo "SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0482\", ATTR{idProduct}==\"$pid\", MODE=\"0660\", GROUP=\"lp\", TAG+=\"uaccess\""
+                echo "SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0482\", ATTR{idProduct}==\"$pid\", MODE=\"0660\", GROUP=\"lp\", TAG+=\"uaccess\", ENV{libsane_matched}=\"yes\""
             done
         } >"$TMP/60-kyocera-gdi-mfp.rules"
         install_file "$TMP/60-kyocera-gdi-mfp.rules" "$ROOT/etc/udev/rules.d/60-kyocera-gdi-mfp.rules" 0644

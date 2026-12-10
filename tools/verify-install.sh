@@ -257,6 +257,12 @@ if [ -d /usr/local/kyocera/scanner ]; then
     owner="$(stat -c %U:%G /usr/local/kyocera/scanner)"
     [ "$perm" = 1770 ] && ok "scratch dir mode 1770" || warn "scratch dir mode is $perm (expected 1770)"
     [ "$owner" = "root:lp" ] && ok "scratch dir owner root:lp" || warn "scratch dir owner is $owner (expected root:lp)"
+    # Check that the current user can actually write to the scratch dir
+    if [ -w /usr/local/kyocera/scanner ]; then
+        ok "scratch dir writable by $(id -un)"
+    else
+        warn "scratch dir NOT writable by $(id -un) (add user to lp group or check ACL)"
+    fi
 fi
 
 # --------------------------------------------------------------------------
