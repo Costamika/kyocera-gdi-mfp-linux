@@ -1200,6 +1200,9 @@ fi
             for pid in $MODEL_PIDS; do
                 echo "SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0482\", ATTR{idProduct}==\"$pid\", MODE=\"0660\", GROUP=\"lp\", TAG+=\"uaccess\", ENV{libsane_matched}=\"yes\""
             done
+            # Prevent the kernel usblp driver from claiming the USB interface so
+            # the SANE backend (libusb) can access the scanner without conflict.
+            echo "ACTION==\"add|change\", SUBSYSTEM==\"usb\", ATTR{idVendor}==\"0482\", RUN+=\"/usr/share/kyocera-gdi-mfp/unbind-usblp.sh\""
         } >"$TMP/60-kyocera-gdi-mfp.rules"
         install_file "$TMP/60-kyocera-gdi-mfp.rules" "$ROOT/etc/udev/rules.d/60-kyocera-gdi-mfp.rules" 0644
         if [ -z "$ROOT" ]; then

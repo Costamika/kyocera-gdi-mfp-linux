@@ -43,6 +43,7 @@ EOF
 # Payload: everything the installer needs, rooted at its own directory.
 install -Dm0755 "$ROOT/install.sh" "$STAGE/usr/share/$PKG/install.sh"
 install -Dm0755 "$ROOT/files/rastertokpsl" "$STAGE/usr/share/$PKG/files/rastertokpsl"
+install -Dm0755 "$ROOT/files/unbind-usblp.sh" "$STAGE/usr/share/$PKG/unbind-usblp.sh"
 install -Dm0644 "$ROOT/LICENSE" "$STAGE/usr/share/doc/$PKG/copyright"
 install -Dm0644 "$ROOT/NOTICE" "$STAGE/usr/share/doc/$PKG/NOTICE"
 install -Dm0644 "$ROOT/README.md" "$STAGE/usr/share/doc/$PKG/README.md"
