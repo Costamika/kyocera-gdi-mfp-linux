@@ -998,7 +998,7 @@ L13_ownership_negative_tests() {
     local unreg_sha_before
     unreg_sha_before="$(sha256sum "$unreg_file")"
     set +e
-    create_or_overwrite_file "$unreg_file" "new content" >"$tmp/neg1.log" 2>&1
+    ( create_or_overwrite_file "$unreg_file" "new content" ) >"$tmp/neg1.log" 2>&1
     local rc1=$?
     set -e
     [ "$rc1" != 0 ] || fail "L13: create_or_overwrite_file accepted unregistered file"
@@ -1011,7 +1011,7 @@ L13_ownership_negative_tests() {
     local symlink_file="$negroot/symlink-to-file"
     ln -s "$symlink_target" "$symlink_file"
     set +e
-    create_or_overwrite_file "$symlink_file" "new content" >"$tmp/neg2.log" 2>&1
+    ( create_or_overwrite_file "$symlink_file" "new content" ) >"$tmp/neg2.log" 2>&1
     local rc2=$?
     set -e
     [ "$rc2" != 0 ] || fail "L13: create_or_overwrite_file accepted symlink to file"
@@ -1023,7 +1023,7 @@ L13_ownership_negative_tests() {
     mkdir -p "$unreg_dir"
     echo "dir content" >"$unreg_dir/inside.txt"
     set +e
-    create_or_overwrite_dir "$unreg_dir" >"$tmp/neg3.log" 2>&1
+    ( create_or_overwrite_dir "$unreg_dir" ) >"$tmp/neg3.log" 2>&1
     local rc3=$?
     set -e
     [ "$rc3" != 0 ] || fail "L13: create_or_overwrite_dir accepted unregistered directory"
@@ -1036,7 +1036,7 @@ L13_ownership_negative_tests() {
     local symlink_dir="$negroot/symlink-to-dir"
     ln -s "$symlink_dir_target" "$symlink_dir"
     set +e
-    create_or_overwrite_dir "$symlink_dir" >"$tmp/neg4.log" 2>&1
+    ( create_or_overwrite_dir "$symlink_dir" ) >"$tmp/neg4.log" 2>&1
     local rc4=$?
     set -e
     [ "$rc4" != 0 ] || fail "L13: create_or_overwrite_dir accepted symlink to directory"
@@ -1099,7 +1099,7 @@ L14_nested_dir_cleanup() {
     ln -s "$deep_dir" "$symlink_path"
     local symlink_child="$symlink_path/child"
     set +e
-    mkdir_tracked "$symlink_child" >"$tmp/neg-dir.log" 2>&1
+    ( mkdir_tracked "$symlink_child" ) >"$tmp/neg-dir.log" 2>&1
     local rc=$?
     set -e
     [ "$rc" != 0 ] || fail "L14: mkdir_tracked accepted symlink in path component"
